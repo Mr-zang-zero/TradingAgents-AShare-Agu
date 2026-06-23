@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { TrendingUp, TrendingDown, Target, Shield, ChevronDown, ChevronUp, Info } from 'lucide-react'
+import { TrendingUp, TrendingDown, Target, Shield, ChevronDown, ChevronUp, Info, MapPin } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { AnalysisReport } from '@/types'
@@ -17,6 +17,7 @@ interface DecisionCardProps {
     stopLossChange?: number
     reasoning?: string
     riskLevel?: 'low' | 'medium' | 'high'
+    entryRange?: string
     report?: AnalysisReport
 }
 
@@ -41,6 +42,7 @@ export default function DecisionCard({
     stopLossChange,
     reasoning,
     riskLevel,
+    entryRange,
     report,
 }: DecisionCardProps) {
     const [expanded, setExpanded] = useState(false)
@@ -67,6 +69,11 @@ export default function DecisionCard({
         medium: 'text-yellow-600 dark:text-yellow-400',
         high: 'text-red-600 dark:text-red-400',
     }
+
+    const isBearish = direction?.includes('偏空') || direction?.includes('看空') || decision === 'sell'
+    const targetLabel = isBearish ? '下行目标' : '目标价'
+    const stopLabel = isBearish ? '止损位' : '止损价'
+    const entryLabel = isBearish ? '卖出区间' : '买入区间'
 
     return (
         <div className="card overflow-hidden">
@@ -117,7 +124,7 @@ export default function DecisionCard({
                 <div className="p-3 rounded-xl bg-red-50 dark:bg-red-500/10 border border-red-100 dark:border-red-500/20">
                     <div className="flex items-center gap-1.5 mb-1">
                         <Target className="w-4 h-4 text-red-600 dark:text-red-400" />
-                        <span className="text-xs text-slate-500">目标价</span>
+                        <span className="text-xs text-slate-500">{targetLabel}</span>
                     </div>
                     <p className="text-xl font-bold text-red-600 dark:text-red-400">
                         {targetPrice != null ? `¥${targetPrice}` : '--'}
@@ -131,7 +138,7 @@ export default function DecisionCard({
                 <div className="p-3 rounded-xl bg-green-50 dark:bg-green-500/10 border border-green-100 dark:border-green-500/20">
                     <div className="flex items-center gap-1.5 mb-1">
                         <Shield className="w-4 h-4 text-green-600 dark:text-green-400" />
-                        <span className="text-xs text-slate-500">止损价</span>
+                        <span className="text-xs text-slate-500">{stopLabel}</span>
                     </div>
                     <p className="text-xl font-bold text-green-600 dark:text-green-400">
                         {stopLoss != null ? `¥${stopLoss}` : '--'}
@@ -143,6 +150,19 @@ export default function DecisionCard({
                     )}
                 </div>
             </div>
+
+            {/* 入场区间 */}
+            {entryRange && (
+                <div className="mb-4 p-3 rounded-xl bg-blue-50 dark:bg-blue-500/10 border border-blue-100 dark:border-blue-500/20">
+                    <div className="flex items-center gap-1.5 mb-1">
+                        <MapPin className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                        <span className="text-xs text-slate-500">{entryLabel}</span>
+                    </div>
+                    <p className="text-xl font-bold text-blue-600 dark:text-blue-400">
+                        ¥{entryRange}
+                    </p>
+                </div>
+            )}
 
             {/* 展开详情 */}
             {expanded && (reasoning || riskLevel) && (

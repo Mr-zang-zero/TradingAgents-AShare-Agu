@@ -1,4 +1,4 @@
-import type { AnalysisRequest, AnalysisResponse, Announcement, AuthUser, AuthVerifyResponse, JobStatus, AnalysisReport, KlineResponse, LatestAnnouncementResponse, PortfolioImportState, PortfolioOverviewResponse, PortfolioPositionInput, Report, ReportDetail, ReportListResponse, RuntimeConfig, RuntimeConfigUpdate, RuntimeConfigUpdateResponse, RuntimeWarmupRequest, RuntimeWarmupResponse, WatchlistItem, WatchlistBatchResponse, ScheduledAnalysis, ScheduledBatchTriggerResponse, StockSearchResult, TrackingBoardResponse, UserToken, UserTokenCreateRequest, WecomWarmupRequest, WecomWarmupResponse, FeedbackItem, FeedbackListResponse, FeedbackUnreadResponse } from '@/types'
+import type { AnalysisRequest, AnalysisResponse, Announcement, AuthUser, AuthVerifyResponse, JobStatus, AnalysisReport, KlineResponse, NiuxiongResponse, GSResponse, RadarResponse, PositionResponse, VolumeWashResponse, FundFlowResponse, BollingerDeviationResponse, DarkPoolAnalysisResponse, LatestAnnouncementResponse, PortfolioImportState, PortfolioOverviewResponse, PortfolioPositionInput, Report, ReportDetail, ReportListResponse, RuntimeConfig, RuntimeConfigUpdate, RuntimeConfigUpdateResponse, RuntimeWarmupRequest, RuntimeWarmupResponse, WatchlistItem, WatchlistBatchResponse, ScheduledAnalysis, ScheduledBatchTriggerResponse, StockSearchResult, TrackingBoardResponse, UserToken, UserTokenCreateRequest, WecomWarmupRequest, WecomWarmupResponse, FeedbackItem, FeedbackListResponse, FeedbackUnreadResponse, BriefingDetailResponse, BriefingListResponse, YangYinHistoryPoint, GoldFingerPoint, RedGreenBgPoint, StrategyDecisionResponse, BiasAnalysisResponse, BiasSnapshotResponse } from '@/types'
 
 export function getBaseUrl(): string {
     const envUrl = (import.meta.env.VITE_API_URL as string) || ''
@@ -75,11 +75,89 @@ class ApiService {
         return this.request(`/v1/jobs/${jobId}/result`)
     }
 
-    async getKline(symbol: string, startDate?: string, endDate?: string): Promise<KlineResponse> {
+    async getKline(symbol: string, startDate?: string, endDate?: string, period?: string, signal?: AbortSignal): Promise<KlineResponse> {
         const params = new URLSearchParams({ symbol })
         if (startDate) params.append('start_date', startDate)
         if (endDate) params.append('end_date', endDate)
-        return this.request<KlineResponse>(`/v1/market/kline?${params}`)
+        if (period) params.append('period', period)
+        return this.request<KlineResponse>(`/v1/market/kline?${params}`, { signal })
+    }
+
+    async getNiuxiong(symbol: string, startDate?: string, endDate?: string, period?: string, signal?: AbortSignal): Promise<NiuxiongResponse> {
+        const params = new URLSearchParams({ symbol })
+        if (startDate) params.append('start_date', startDate)
+        if (endDate) params.append('end_date', endDate)
+        if (period) params.append('period', period)
+        return this.request<NiuxiongResponse>(`/v1/market/niuxiong?${params}`, { signal })
+    }
+
+    async getGsStrategy(symbol: string, startDate?: string, endDate?: string, period?: string, signal?: AbortSignal): Promise<GSResponse> {
+        const params = new URLSearchParams({ symbol })
+        if (startDate) params.append('start_date', startDate)
+        if (endDate) params.append('end_date', endDate)
+        if (period) params.append('period', period)
+        return this.request<GSResponse>(`/v1/market/gs-strategy?${params}`, { signal })
+    }
+
+    async getRadar(symbol: string, startDate?: string, endDate?: string, period?: string, signal?: AbortSignal): Promise<RadarResponse> {
+        const params = new URLSearchParams({ symbol })
+        if (startDate) params.append('start_date', startDate)
+        if (endDate) params.append('end_date', endDate)
+        if (period) params.append('period', period)
+        return this.request<RadarResponse>(`/v1/market/radar?${params}`, { signal })
+    }
+
+    async getPosition(symbol: string, startDate?: string, endDate?: string, period?: string, signal?: AbortSignal): Promise<PositionResponse> {
+        const params = new URLSearchParams({ symbol })
+        if (startDate) params.append('start_date', startDate)
+        if (endDate) params.append('end_date', endDate)
+        if (period) params.append('period', period)
+        return this.request<PositionResponse>(`/v1/market/position?${params}`, { signal })
+    }
+
+    async getVolumeWash(symbol: string, startDate?: string, endDate?: string, period?: string, signal?: AbortSignal): Promise<VolumeWashResponse> {
+        const params = new URLSearchParams({ symbol })
+        if (startDate) params.append('start_date', startDate)
+        if (endDate) params.append('end_date', endDate)
+        if (period) params.append('period', period)
+        return this.request<VolumeWashResponse>(`/v1/market/volume-wash?${params}`, { signal })
+    }
+
+    async getFundFlow(symbol: string, startDate?: string, endDate?: string, period?: string, signal?: AbortSignal): Promise<FundFlowResponse> {
+        const params = new URLSearchParams({ symbol })
+        if (startDate) params.append('start_date', startDate)
+        if (endDate) params.append('end_date', endDate)
+        if (period) params.append('period', period)
+        return this.request<FundFlowResponse>(`/v1/market/fund-flow?${params}`, { signal })
+    }
+
+    async getBollingerDeviation(symbol: string, startDate?: string, endDate?: string, period?: string, signal?: AbortSignal): Promise<BollingerDeviationResponse> {
+        const params = new URLSearchParams({ symbol })
+        if (startDate) params.append('start_date', startDate)
+        if (endDate) params.append('end_date', endDate)
+        if (period) params.append('period', period)
+        return this.request<BollingerDeviationResponse>(`/v1/market/bollinger-deviation?${params}`, { signal })
+    }
+
+    async getDarkPoolAnalysis(symbol: string, date?: string): Promise<DarkPoolAnalysisResponse> {
+        const params = new URLSearchParams({ symbol })
+        if (date) params.append('date', date)
+        return this.request<DarkPoolAnalysisResponse>(`/v1/market/dark-pool-analysis?${params}`)
+    }
+
+    async getStrategyDecision(symbol: string): Promise<StrategyDecisionResponse> {
+        const params = new URLSearchParams({ symbol })
+        return this.request<StrategyDecisionResponse>(`/v1/strategy/39rules-decision?${params}`)
+    }
+
+    async getBiasAnalysis(symbol: string): Promise<BiasAnalysisResponse> {
+        const params = new URLSearchParams({ symbol })
+        return this.request<BiasAnalysisResponse>(`/v1/market/bias-analysis?${params}`)
+    }
+
+    async getBiasSnapshot(symbol: string): Promise<BiasSnapshotResponse> {
+        const params = new URLSearchParams({ symbol })
+        return this.request<BiasSnapshotResponse>(`/v1/market/bias-snapshot?${params}`)
     }
 
     async chatCompletion(
@@ -138,6 +216,13 @@ class ApiService {
         })
     }
 
+    async deleteReportsBatch(reportIds: string[]): Promise<{ deleted_ids: string[]; missing_ids: string[] }> {
+        return this.request<{ deleted_ids: string[]; missing_ids: string[] }>('/v1/reports/batch/delete', {
+            method: 'POST',
+            body: JSON.stringify({ report_ids: reportIds }),
+        })
+    }
+
 
     async createReport(report: {
         symbol: string
@@ -163,6 +248,12 @@ class ApiService {
     }
     async removeFromWatchlist(id: string): Promise<void> {
         await this.request('/v1/watchlist/' + id, { method: 'DELETE' })
+    }
+    async updateWatchlistNotes(id: string, notes: string): Promise<{ id: string; notes: string }> {
+        return this.request('/v1/watchlist/' + id, {
+            method: 'PUT',
+            body: JSON.stringify({ notes }),
+        })
     }
 
     // Scheduled Analysis
@@ -231,6 +322,21 @@ class ApiService {
 
     async clearPortfolioImport(): Promise<void> {
         await this.request('/v1/portfolio/imports', { method: 'DELETE' })
+    }
+
+    async deletePortfolioPosition(symbol: string): Promise<void> {
+        await this.request(`/v1/portfolio/positions/${encodeURIComponent(symbol)}`, { method: 'DELETE' })
+    }
+
+    async updatePortfolioPosition(symbol: string, data: {
+        name?: string
+        current_position?: number
+        average_cost?: number
+    }): Promise<PortfolioPositionInput> {
+        return this.request<PortfolioPositionInput>(`/v1/portfolio/positions/${encodeURIComponent(symbol)}`, {
+            method: 'PATCH',
+            body: JSON.stringify(data),
+        })
     }
 
     async parsePositionImage(file: File): Promise<{ positions: PortfolioPositionInput[] }> {
@@ -344,6 +450,68 @@ class ApiService {
 
     async markFeedbackRead(id: string): Promise<void> {
         return this.request<void>(`/v1/feedbacks/${id}/read`, { method: 'POST' })
+    }
+
+    // Accuracy / Backtest
+    async getAccuracySummary(): Promise<any> {
+        return this.request<any>('/v1/accuracy/summary')
+    }
+    async getAccuracyDetails(limit = 50, offset = 0): Promise<any> {
+        return this.request<any>(`/v1/accuracy/details?limit=${limit}&offset=${offset}`)
+    }
+    async runAccuracyBackfill(force = false): Promise<any> {
+        return this.request<any>(`/v1/accuracy/backfill?force=${force}`, { method: 'POST' })
+    }
+
+    // Generic methods for admin and other modules
+    async get<T>(endpoint: string): Promise<T> {
+        return this.request<T>(endpoint)
+    }
+    async post<T>(endpoint: string, data?: any): Promise<T> {
+        return this.request<T>(endpoint, {
+            method: 'POST',
+            body: data ? JSON.stringify(data) : undefined,
+        })
+    }
+    async delete<T>(endpoint: string): Promise<T> {
+        return this.request<T>(endpoint, { method: 'DELETE' })
+    }
+
+    // Pre-market Briefing
+    async getBriefing(date?: string): Promise<BriefingDetailResponse> {
+        const params = new URLSearchParams()
+        if (date) params.append('date', date)
+        const qs = params.toString()
+        return this.request<BriefingDetailResponse>(`/v1/briefing/daily${qs ? `?${qs}` : ''}`)
+    }
+
+    async generateBriefing(date?: string): Promise<BriefingDetailResponse> {
+        const params = new URLSearchParams()
+        if (date) params.append('date', date)
+        const qs = params.toString()
+        return this.request<BriefingDetailResponse>(`/v1/briefing/generate${qs ? `?${qs}` : ''}`, {
+            method: 'POST',
+        })
+    }
+
+    async listBriefings(limit = 30): Promise<BriefingListResponse> {
+        return this.request<BriefingListResponse>(`/v1/briefing/list?limit=${limit}`)
+    }
+
+    async getYangYinHistory(days = 30): Promise<YangYinHistoryPoint[]> {
+        return this.request<YangYinHistoryPoint[]>(`/v1/yang-yin/history?days=${days}`)
+    }
+
+    async getGoldFingerHistory(days = 30): Promise<GoldFingerPoint[]> {
+        return this.request<GoldFingerPoint[]>(`/v1/gold-finger/history?days=${days}`)
+    }
+
+    async getRedGreenBgHistory(days = 30): Promise<RedGreenBgPoint[]> {
+        return this.request<RedGreenBgPoint[]>(`/v1/red-green-bg/history?days=${days}`)
+    }
+
+    async ensureYangYinData(): Promise<{ok: boolean; rebuilt: boolean}> {
+        return this.request<{ok: boolean; rebuilt: boolean}>(`/v1/yang-yin/ensure-data`)
     }
 }
 

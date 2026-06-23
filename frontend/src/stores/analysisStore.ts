@@ -18,6 +18,7 @@ import type {
     RiskItem,
     KeyMetric,
     DebateMessage,
+    KlinePeriod,
 } from '@/types'
 
 export interface ChatMessage {
@@ -83,6 +84,9 @@ interface AnalysisState {
     // Current analysis horizon (for badge display)
     currentHorizon: string | null
 
+    // K-line period
+    klinePeriod: KlinePeriod
+
     // Actions
     setCurrentJobId: (jobId: string | null) => void
     setCurrentSymbol: (symbol: string) => void
@@ -104,10 +108,18 @@ interface AnalysisState {
         targetPrice?: number | null
         stopLoss?: number | null
     }) => void
+    setReportAndStructuredData: (report: AnalysisReport | null, data: {
+        riskItems?: RiskItem[]
+        keyMetrics?: KeyMetric[]
+        confidence?: number | null
+        targetPrice?: number | null
+        stopLoss?: number | null
+    }) => void
     setIsAnalyzing: (isAnalyzing: boolean) => void
     setIsConnected: (isConnected: boolean) => void
     setAnalysisRunState: (state: 'idle' | 'running' | 'completed' | 'failed', error?: string | null) => void
     setCurrentHorizon: (horizon: string | null) => void
+    setKlinePeriod: (period: KlinePeriod) => void
     addChatMessage: (message: ChatMessage) => void
     appendToChatMessage: (id: string, chunk: string) => void
     setMessageContent: (id: string, content: string) => void
@@ -191,6 +203,7 @@ export const useAnalysisStore = create<AnalysisState>()(persist((set) => ({
     analysisRunState: 'idle',
     analysisRunError: null,
     currentHorizon: null,
+    klinePeriod: 'daily',
 
     setCurrentJobId: (jobId) => set({ currentJobId: jobId }),
 
@@ -405,6 +418,7 @@ export const useAnalysisStore = create<AnalysisState>()(persist((set) => ({
         analysisRunState: 'idle',
         analysisRunError: null,
         currentHorizon: null,
+        klinePeriod: 'daily',
     }),
 
     addLog: (log) => set((state) => ({
@@ -424,16 +438,36 @@ export const useAnalysisStore = create<AnalysisState>()(persist((set) => ({
         jobStopLoss: data.stopLoss ?? null,
     }),
 
+    // 合并 report + structured 写入，一次 set() 避免中间渲染导致价格闪现 --
+    setReportAndStructuredData: (report, data) => set((state) => ({
+        report,
+        currentSymbol: report?.symbol || state.currentSymbol,
+        riskItems: data.riskItems ?? [],
+        keyMetrics: data.keyMetrics ?? [],
+        jobConfidence: data.confidence ?? null,
+        jobTargetPrice: data.targetPrice ?? null,
+        jobStopLoss: data.stopLoss ?? null,
+    })),
+
     setIsAnalyzing: (isAnalyzing) => set({ isAnalyzing }),
 
     setIsConnected: (isConnected) => set({ isConnected }),
 
-    setAnalysisRunState: (analysisRunState, error = null) => set({
+    setAnalysisRunState: (analysisRunState, error = null) => set((state) => ({
         analysisRunState,
         analysisRunError: analysisRunState === 'failed' ? error : null,
-    }),
+        ...(analysisRunState === 'completed' ? {
+            agents: state.agents.map(a =>
+                a.status === 'pending'
+                    ? { ...a, status: 'completed' as const, finishedAt: a.finishedAt ?? Date.now() }
+                    : a
+            ),
+        } : {}),
+    })),
 
     setCurrentHorizon: (horizon) => set({ currentHorizon: horizon }),
+
+    setKlinePeriod: (klinePeriod) => set({ klinePeriod }),
 
     reset: () => set((state) => ({
         currentJobId: null,
@@ -464,6 +498,7 @@ export const useAnalysisStore = create<AnalysisState>()(persist((set) => ({
     storage: createJSONStorage(() => debouncedStorage),
     partialize: (state) => ({
         currentSymbol: state.currentSymbol,
+        klinePeriod: state.klinePeriod,
         report: state.report,
         riskItems: state.riskItems,
         keyMetrics: state.keyMetrics,
@@ -476,20 +511,23 @@ export const useAnalysisStore = create<AnalysisState>()(persist((set) => ({
     }),
     merge: (persistedState, currentState) => {
         const persisted = (persistedState ?? {}) as Partial<AnalysisState>
+        const hasCompletedReport = !!persisted.report && Object.keys(persisted.report).length > 0
         return {
             ...currentState,
             ...persisted,
             currentJobId: null,
             jobStatus: null,
-            agents: initialAgents.map(a => ({ ...a, status: 'pending' })),
+            agents: hasCompletedReport
+                ? initialAgents.map(a => ({ ...a, status: 'completed' as const }))
+                : initialAgents.map(a => ({ ...a, status: 'pending' as const })),
             streamingSections: {},
             debateMessages: {},
-        debateScrollTick: 0,
+            debateScrollTick: 0,
             milestones: [],
             logs: [],
             isAnalyzing: false,
             isConnected: false,
-            analysisRunState: 'idle',
+            analysisRunState: hasCompletedReport ? 'completed' : 'idle',
             analysisRunError: null,
             chatMessages: persisted.chatMessages?.length ? persisted.chatMessages : currentState.chatMessages,
         }

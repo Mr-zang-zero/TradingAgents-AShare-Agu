@@ -1,3 +1,6 @@
+# Data cache (large, regenerated at runtime — never commit)
+data/yang_yin_cache/
+
 # Docs (local design/plan documents)
 docs/
 
@@ -252,3 +255,4 @@ frontend/node_modules/
 .vite/
 uv.lock.cp313
 .worktrees/
+.deploy_state.json

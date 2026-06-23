@@ -1,3 +1,4 @@
+import logging as _logging
 import re
 import time
 import threading
@@ -9,6 +10,8 @@ from stockstats import wrap
 
 from .base import BaseMarketDataProvider
 from ..trade_calendar import cn_market_phase, cn_no_data_reason, cn_today_str, is_cn_trading_day
+
+logger = _logging.getLogger(__name__)
 
 
 # ── akshare 并发控制 ──
@@ -29,8 +32,6 @@ def set_scheduled_task_context(value: bool = True) -> contextvars.Token:
     """标记当前上下文为定时任务（会通过 asyncio.to_thread 自动传播到工作线程）"""
     return _is_scheduled_task.set(value)
 
-
-import logging as _logging
 
 _lock_logger = _logging.getLogger(__name__)
 
@@ -323,7 +324,7 @@ class CnAkshareProvider(BaseMarketDataProvider):
                     if i < 1:
                         time.sleep(0.6 * (i + 1))
 
-            # Source 2: Sina
+            # Source 2: Sina (volume in 股, normalize to 手)
             try:
                 df = ak.stock_zh_a_daily(
                     symbol=symbol_with_market,
@@ -332,9 +333,11 @@ class CnAkshareProvider(BaseMarketDataProvider):
                     adjust="qfq",
                 )
                 out = self._normalize_hist_df(df)
+                if not out.empty:
+                    out["Volume"] = out["Volume"] / 100
                 return self._maybe_append_realtime_row(symbol, out, end_date, assume_locked=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Sina hist fallback failed for %s: %s", symbol, exc)
 
             # Source 3: Tencent
             try:
@@ -346,20 +349,63 @@ class CnAkshareProvider(BaseMarketDataProvider):
                 )
                 out = self._normalize_hist_df(df)
                 return self._maybe_append_realtime_row(symbol, out, end_date, assume_locked=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Tencent hist fallback failed for %s: %s", symbol, exc)
 
             raise NotImplementedError(
                 f"cn_akshare is temporarily unavailable for price history (eastmoney/sina/tencent all failed): {em_last_exc}"
             ) from em_last_exc
 
+    def _fetch_realtime_row_sina(self, symbol: str) -> pd.DataFrame:
+        import urllib.request
+
+        sina_symbol = self._sina_symbol(symbol)
+        url = f"http://hq.sinajs.cn/list={sina_symbol}"
+        req = urllib.request.Request(url, headers={
+            "Referer": "https://finance.sina.com.cn",
+            "User-Agent": "Mozilla/5.0",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read().decode(resp.headers.get_content_charset() or "gbk")
+        except Exception:
+            return pd.DataFrame()
+
+        m = re.search(r'hq_str_\w+="(.+)"', raw)
+        if not m:
+            return pd.DataFrame()
+        parts = m.group(1).split(",")
+        if len(parts) < 32:
+            return pd.DataFrame()
+
+        try:
+            date_val = pd.to_datetime(parts[30], errors="coerce")
+            if pd.isna(date_val):
+                date_val = pd.to_datetime(cn_today_str())
+            row = {
+                "Date": pd.to_datetime(date_val).normalize(),
+                "Open": pd.to_numeric(parts[1], errors="coerce"),
+                "High": pd.to_numeric(parts[4], errors="coerce"),
+                "Low": pd.to_numeric(parts[5], errors="coerce"),
+                "Close": pd.to_numeric(parts[3], errors="coerce"),
+                "Volume": pd.to_numeric(parts[8], errors="coerce") / 100,  # Sina返回股，转手对齐Eastmoney
+            }
+        except (ValueError, IndexError):
+            return pd.DataFrame()
+        rt = pd.DataFrame([row]).dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+        return rt
+
     def _fetch_realtime_row_unlocked(self, symbol: str) -> pd.DataFrame:
-        ak = self._ak()
-        spot = ak.stock_individual_spot_xq(symbol=self._xq_symbol(symbol))
+        try:
+            ak = self._ak()
+            spot = ak.stock_individual_spot_xq(symbol=self._xq_symbol(symbol))
+        except Exception:
+            return self._fetch_realtime_row_sina(symbol)
+
         if spot is None or spot.empty:
-            return pd.DataFrame()
+            return self._fetch_realtime_row_sina(symbol)
         if not {"item", "value"}.issubset(set(spot.columns)):
-            return pd.DataFrame()
+            return self._fetch_realtime_row_sina(symbol)
         kv = dict(zip(spot["item"].astype(str), spot["value"]))
 
         date_val = pd.to_datetime(kv.get("时间"), errors="coerce")
@@ -374,6 +420,8 @@ class CnAkshareProvider(BaseMarketDataProvider):
             "Volume": pd.to_numeric(kv.get("成交量"), errors="coerce"),
         }
         rt = pd.DataFrame([row]).dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+        if rt.empty:
+            return self._fetch_realtime_row_sina(symbol)
         return rt
 
     def _fetch_realtime_row(self, symbol: str) -> pd.DataFrame:
@@ -422,7 +470,8 @@ class CnAkshareProvider(BaseMarketDataProvider):
             merged = pd.concat([hist_df, rt], ignore_index=True)
             merged = merged.sort_values("Date").drop_duplicates(subset=["Date"], keep="last")
             return merged.reset_index(drop=True)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to append realtime row for %s: %s", symbol, exc)
             return hist_df
 
     def get_stock_data(self, symbol: str, start_date: str, end_date: str) -> str:
@@ -809,7 +858,8 @@ class CnAkshareProvider(BaseMarketDataProvider):
                 timeout=5,
             )
             resp.encoding = "gbk"
-        except Exception:
+        except Exception as exc:
+            logger.debug("Sina realtime quotes fetch failed: %s", exc)
             return json.dumps({})
 
         result: dict[str, dict] = {}
@@ -842,7 +892,7 @@ class CnAkshareProvider(BaseMarketDataProvider):
                     "previous_close": prev_close,
                     "change": change,
                     "change_pct": change_pct,
-                    "volume": self._safe_float(fields[8]),
+                    "volume": self._safe_float(fields[8]) / 100 if self._safe_float(fields[8]) is not None else None,  # Sina返回股，转手对齐Eastmoney
                     "amount": self._safe_float(fields[9]),
                     "quote_time": quote_time,
                     "source": "sina",
@@ -938,3 +988,457 @@ class CnAkshareProvider(BaseMarketDataProvider):
             return f"雪球热搜前20：\n{df.head(20).to_string(index=False)}"
         except Exception as exc:
             return f"雪球热搜数据获取失败：{type(exc).__name__}: {exc}"
+
+    # ── 新增数据源：北向资金、融资融券、大宗交易、龙虎榜席位、机构调研、股东增减持、限售解禁、股权质押 ──
+
+    def get_hsgt_individual(self, symbol: str) -> str:
+        """获取个股北向资金持仓历史（沪/深港通）。"""
+        try:
+            ak = self._ak()
+            code = self._normalize_symbol(symbol)
+            with AKSHARE_CALL_LOCK:
+                df = ak.stock_hsgt_individual_em(symbol=code)
+            if df is None or df.empty:
+                return f"{symbol} 北向资金持仓数据暂不可用。"
+            # 数据时效性检查：该 API 数据更新滞后，若最新日期超过 30 天视为过期
+            date_col = None
+            for col in df.columns:
+                if "日期" in str(col):
+                    date_col = col
+                    break
+            if date_col is not None:
+                latest = str(df[date_col].max())
+                from datetime import datetime, timedelta
+                try:
+                    latest_dt = datetime.strptime(latest[:10], "%Y-%m-%d")
+                    if (datetime.now() - latest_dt).days > 30:
+                        return f"{symbol} 北向资金持仓数据已过期（最新：{latest[:10]}），无近期数据。"
+                except (ValueError, TypeError):
+                    pass
+            recent = df.tail(10)
+            return f"{symbol} 北向资金持仓（近10日）：\n{recent.to_string(index=False)}"
+        except Exception as exc:
+            return f"北向资金数据获取失败：{type(exc).__name__}: {exc}"
+
+    def get_hsgt_flow(self) -> str:
+        """获取沪/深股通近期整体净流入趋势。"""
+        try:
+            ak = self._ak()
+            results = []
+            for channel in ("沪股通", "深股通"):
+                with AKSHARE_CALL_LOCK:
+                    df = ak.stock_hsgt_hist_em(symbol=channel)
+                if df is not None and not df.empty:
+                    recent = df.tail(5)
+                    results.append(f"【{channel}】\n{recent.to_string(index=False)}")
+            if not results:
+                return "北向资金整体流入数据暂不可用。"
+            return "北向资金整体净流入趋势（近5日）：\n" + "\n\n".join(results)
+        except Exception as exc:
+            return f"北向资金流入数据获取失败：{type(exc).__name__}: {exc}"
+
+    def get_margin_detail(self, symbol: str, date: str) -> str:
+        """获取个股融资融券明细（自动合并沪深交易所）。"""
+        try:
+            ak = self._ak()
+            code = self._normalize_symbol(symbol)
+            date_str = date.replace("-", "")
+            frames = []
+            for api_fn in (ak.stock_margin_detail_sse, ak.stock_margin_detail_szse):
+                try:
+                    with AKSHARE_CALL_LOCK:
+                        df = api_fn(date=date_str)
+                    if df is not None and not df.empty and len(df.columns) > 0:
+                        frames.append(df)
+                except Exception:
+                    continue
+            if not frames:
+                return f"{symbol} 在 {date} 融资融券数据暂不可用（非交易日或数据未更新）。"
+            combined = pd.concat(frames, ignore_index=True)
+            code_col = None
+            for col in combined.columns:
+                if "证券" in str(col) and "代码" in str(col):
+                    code_col = col
+                    break
+            if code_col:
+                filtered = combined[combined[code_col].astype(str).str.contains(code)]
+            else:
+                filtered = combined
+            if filtered.empty:
+                return f"{symbol} 在 {date} 无融资融券记录。"
+            return f"{symbol} 融资融券明细（{date}）：\n{filtered.head(5).to_string(index=False)}"
+        except Exception as exc:
+            return f"融资融券数据获取失败：{type(exc).__name__}: {exc}"
+
+    def get_block_trades(self, symbol: str, start_date: str, end_date: str) -> str:
+        """获取个股大宗交易明细。"""
+        try:
+            ak = self._ak()
+            code = self._normalize_symbol(symbol)
+            sd = start_date.replace("-", "")
+            ed = end_date.replace("-", "")
+            with AKSHARE_CALL_LOCK:
+                df = ak.stock_dzjy_mrmx(symbol="A股", start_date=sd, end_date=ed)
+            if df is None or df.empty:
+                return f"{symbol} 在 {start_date}~{end_date} 无大宗交易数据。"
+            code_col = None
+            for col in df.columns:
+                if "证券" in str(col) and "代码" in str(col):
+                    code_col = col
+                    break
+            if code_col:
+                filtered = df[df[code_col].astype(str).str.contains(code)]
+            else:
+                filtered = df
+            if filtered.empty:
+                return f"{symbol} 在 {start_date}~{end_date} 无大宗交易记录。"
+            return f"{symbol} 大宗交易明细（{start_date}~{end_date}）：\n{filtered.tail(10).to_string(index=False)}"
+        except Exception as exc:
+            return f"大宗交易数据获取失败：{type(exc).__name__}: {exc}"
+
+    def get_lhb_institution_stats(self, symbol: str, start_date: str, end_date: str) -> str:
+        """获取龙虎榜机构买卖统计。"""
+        try:
+            ak = self._ak()
+            code = self._normalize_symbol(symbol)
+            sd = start_date.replace("-", "")
+            ed = end_date.replace("-", "")
+            with AKSHARE_CALL_LOCK:
+                df = ak.stock_lhb_jgmmtj_em(start_date=sd, end_date=ed)
+            if df is None or df.empty:
+                return f"{symbol} 在 {start_date}~{end_date} 无机构买卖统计数据。"
+            code_col = None
+            for col in df.columns:
+                if "证券" in str(col) and "代码" in str(col):
+                    code_col = col
+                    break
+            if code_col:
+                filtered = df[df[code_col].astype(str).str.contains(code)]
+            else:
+                filtered = df
+            if filtered.empty:
+                return f"{symbol} 在 {start_date}~{end_date} 无机构买卖统计记录。"
+            return f"{symbol} 龙虎榜机构买卖统计（{start_date}~{end_date}）：\n{filtered.to_string(index=False)}"
+        except Exception as exc:
+            return f"龙虎榜机构统计获取失败：{type(exc).__name__}: {exc}"
+
+    def get_lhb_active_seats(self, start_date: str, end_date: str) -> str:
+        """获取龙虎榜活跃营业部排行（市场级）。"""
+        try:
+            ak = self._ak()
+            sd = start_date.replace("-", "")
+            ed = end_date.replace("-", "")
+            with AKSHARE_CALL_LOCK:
+                df = ak.stock_lhb_hyyyb_em(start_date=sd, end_date=ed)
+            if df is None or df.empty:
+                return f"{start_date}~{end_date} 活跃营业部数据暂不可用。"
+            return f"龙虎榜活跃营业部排行（{start_date}~{end_date}，前10）：\n{df.head(10).to_string(index=False)}"
+        except Exception as exc:
+            return f"龙虎榜活跃营业部获取失败：{type(exc).__name__}: {exc}"
+
+    def get_research_reports(self, symbol: str) -> str:
+        """获取个股机构研报列表（含评级和盈利预测）。"""
+        try:
+            ak = self._ak()
+            code = self._normalize_symbol(symbol)
+            with AKSHARE_CALL_LOCK:
+                df = ak.stock_research_report_em(symbol=code)
+            if df is None or df.empty:
+                return f"{symbol} 机构研报数据暂不可用。"
+            recent = df.head(5)
+            return f"{symbol} 机构研报（最近5篇）：\n{recent.to_string(index=False)}"
+        except Exception as exc:
+            return f"机构研报数据获取失败：{type(exc).__name__}: {exc}"
+
+    def get_shareholder_changes(self, symbol: str) -> str:
+        """获取个股股东增减持记录。"""
+        try:
+            ak = self._ak()
+            code = self._normalize_symbol(symbol)
+            with AKSHARE_CALL_LOCK:
+                df = ak.stock_shareholder_change_ths(symbol=code)
+            if df is None or df.empty:
+                return f"{symbol} 股东增减持数据暂不可用。"
+            recent = df.head(5)
+            return f"{symbol} 股东增减持记录（最近5条）：\n{recent.to_string(index=False)}"
+        except Exception as exc:
+            return f"股东增减持数据获取失败：{type(exc).__name__}: {exc}"
+
+    def get_restricted_release(self, symbol: str) -> str:
+        """获取个股限售解禁时间表。"""
+        try:
+            ak = self._ak()
+            code = self._normalize_symbol(symbol)
+            with AKSHARE_CALL_LOCK:
+                df = ak.stock_restricted_release_queue_sina(symbol=code)
+            if df is None or df.empty:
+                return f"{symbol} 限售解禁数据暂不可用。"
+            # 数据时效性检查：若解禁日期全部早于当年，视为过期
+            date_col = None
+            for col in df.columns:
+                if "解禁" in str(col) and "日期" in str(col):
+                    date_col = col
+                    break
+            if date_col is not None:
+                latest = str(df[date_col].max())
+                from datetime import datetime
+                try:
+                    latest_dt = datetime.strptime(latest[:10], "%Y-%m-%d")
+                    if latest_dt.year < datetime.now().year:
+                        return f"{symbol} 限售解禁数据已过期（最新解禁：{latest[:10]}），无近期数据。"
+                except (ValueError, TypeError):
+                    pass
+            recent = df.head(5)
+            return f"{symbol} 限售解禁计划（最近5批）：\n{recent.to_string(index=False)}"
+        except Exception as exc:
+            return f"限售解禁数据获取失败：{type(exc).__name__}: {exc}"
+
+    def get_pledge_ratio(self, date: str) -> str:
+        """获取全市场股权质押比率。"""
+        try:
+            ak = self._ak()
+            date_str = date.replace("-", "")
+            with AKSHARE_CALL_LOCK:
+                result = ak.stock_gpzy_pledge_ratio_em(date=date_str)
+            if result is None or (hasattr(result, 'empty') and result.empty):
+                return f"{date} 股权质押数据暂不可用（非交易日或数据未更新）。"
+            return f"全市场股权质押比率（{date}，前20高质押比例）：\n{result.head(20).to_string(index=False)}"
+        except Exception:
+            return f"{date} 股权质押数据暂不可用（非交易日或数据未更新）。"
+
+    # ── Phase 2: 资金面/筹码/板块/公告（来自 a-stock-data SKILL） ──
+
+    def get_shareholder_count(self, symbol: str) -> str:
+        """获取股东户数变化（筹码集中度）。东财 datacenter RPT_HOLDERNUMLATEST。"""
+        import json
+        try:
+            from .em_http_utils import eastmoney_datacenter
+        except ImportError:
+            return f"{symbol} 股东户数数据获取失败：em_http_utils 不可用。"
+        code = self._normalize_symbol(symbol)
+        try:
+            rows = eastmoney_datacenter(
+                report_name="RPT_HOLDERNUMLATEST",
+                columns="ALL",
+                filter_str=f'(SECURITY_CODE="{code}")',
+                page_size=5,
+                sort_columns="END_DATE",
+                sort_types="-1",
+            )
+            if not rows:
+                return f"{symbol} 股东户数数据暂不可用。"
+            df = pd.DataFrame(rows)
+            return f"{symbol} 股东户数变化（最近5期）：\n{df.head(5).to_string(index=False)}"
+        except Exception as exc:
+            return f"{symbol} 股东户数数据获取失败：{type(exc).__name__}: {exc}"
+
+    def get_dividend_history(self, symbol: str) -> str:
+        """获取分红送转历史（每股派息/送股/转增）。东财 datacenter RPT_SHAREBONUS_DET。"""
+        code = self._normalize_symbol(symbol)
+        try:
+            from .em_http_utils import eastmoney_datacenter
+            rows = eastmoney_datacenter(
+                report_name="RPT_SHAREBONUS_DET",
+                columns="ALL",
+                filter_str=f'(SECURITY_CODE="{code}")',
+                page_size=20,
+                sort_columns="EQUITY_RECORD_DATE",
+                sort_types="-1",
+            )
+            if not rows:
+                return f"{symbol} 分红送转数据暂不可用。"
+            df = pd.DataFrame(rows)
+            return f"{symbol} 分红送转历史（最近20笔）：\n{df.to_string(index=False)}"
+        except Exception as exc:
+            return f"{symbol} 分红送转数据获取失败：{type(exc).__name__}: {exc}"
+
+    def get_concept_board(self, symbol: str) -> str:
+        """获取个股所属概念/行业/地域板块归属。东财 slist（spt=3），回退同花顺。"""
+        code = self._normalize_symbol(symbol)
+        market = "1" if code.startswith(("6", "9")) else "0"
+        secid = f"{market}.{code}"
+        try:
+            from .em_http_utils import em_get
+            url = "https://push2.eastmoney.com/api/qt/slist/get"
+            params = {
+                "spt": "3", "fltt": "2", "invt": "2",
+                "fields": "f12,f14,f13,f3,f2,f15",
+                "secids": secid,
+            }
+            r = em_get(url, params=params, timeout=10,
+                       headers={"Referer": "https://quote.eastmoney.com/"})
+            data = r.json()
+            items = (data.get("data") or {}).get("diff")
+            if items:
+                result = []
+                for it in items:
+                    result.append({
+                        "代码": it.get("f12", ""),
+                        "板块名称": it.get("f14", ""),
+                        "板块类型": it.get("f13", ""),
+                        "涨跌幅%": it.get("f3", ""),
+                        "最新价": it.get("f2", ""),
+                    })
+                df = pd.DataFrame(result)
+                return f"{symbol} 所属板块归属：\n{df.to_string(index=False)}"
+        except Exception:
+            pass
+        return self._concept_board_ths_fallback(symbol)
+
+    def _concept_board_ths_fallback(self, symbol: str) -> str:
+        """Fallback: use THS/xueqiu basic info for industry/concept data."""
+        try:
+            with AKSHARE_CALL_LOCK:
+                ak = self._ak()
+                df_info = ak.stock_individual_basic_info_xq(symbol=self._xq_symbol(symbol))
+                if df_info is not None and not df_info.empty:
+                    items = dict(zip(df_info["item"].astype(str), df_info["value"].astype(str)))
+                    result = []
+                    for key in ["行业", "板块", "概念", "上市板块"]:
+                        if key in items:
+                            result.append({"分类": key, "内容": items[key]})
+                    if result:
+                        df = pd.DataFrame(result)
+                        return f"{symbol} 所属板块归属（同花顺）：\n{df.to_string(index=False)}"
+        except Exception as exc:
+            logger.debug("THS concept board fallback failed for %s: %s", symbol, exc)
+        return f"{symbol} 概念板块数据暂不可用。"
+
+    def get_individual_fund_flow_120d(self, symbol: str) -> str:
+        """获取个股120日主力资金流向。东财 push2his daykline。"""
+        code = self._normalize_symbol(symbol)
+        market = "1" if code.startswith(("6", "9")) else "0"
+        secid = f"{market}.{code}"
+        try:
+            from .em_http_utils import em_get
+            url = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+            params = {
+                "lmt": "120", "klt": "101", "secid": secid,
+                "fields1": "f1,f2,f3,f7",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65",
+            }
+            r = em_get(url, params=params, timeout=15,
+                       headers={"Referer": "https://quote.eastmoney.com/"})
+            data = r.json()
+            if not data.get("data") or not data["data"].get("klines"):
+                # Fallback: try akshare's built-in method
+                return self._fund_flow_ak_fallback(symbol)
+            klines = data["data"]["klines"]
+            if not klines:
+                return f"{symbol} 120日资金流向数据暂不可用。"
+            rows = []
+            for line in klines[-20:]:
+                parts = line.split(",")
+                if len(parts) >= 6:
+                    rows.append({
+                        "日期": parts[0],
+                        "主力净流入(万)": self._safe_float(parts[1]),
+                        "小单净流入(万)": self._safe_float(parts[2]),
+                        "中单净流入(万)": self._safe_float(parts[3]),
+                        "大单净流入(万)": self._safe_float(parts[4]),
+                        "超大单净流入(万)": self._safe_float(parts[5]),
+                    })
+            if not rows:
+                return f"{symbol} 120日资金流向数据暂不可用。"
+            df = pd.DataFrame(rows)
+            return f"{symbol} 资金流向（近20日）：\n{df.to_string(index=False)}"
+        except Exception as exc:
+            return self._fund_flow_ak_fallback(symbol)
+
+    def _fund_flow_ak_fallback(self, symbol: str) -> str:
+        """Fallback: use akshare stock_individual_fund_flow for fund flow data."""
+        try:
+            ak = self._ak()
+            code = self._normalize_symbol(symbol)
+            market = "sh" if code[:1] in ("5", "6", "9") else "sz"
+            with AKSHARE_CALL_LOCK:
+                df = ak.stock_individual_fund_flow(stock=code, market=market)
+            if df is None or df.empty:
+                return f"{symbol} 资金流向数据暂不可用。"
+            recent = df.tail(20)
+            return f"{symbol} 资金流向（近20日，akshare备选）：\n{recent.to_string(index=False)}"
+        except Exception as exc:
+            return f"{symbol} 资金流向数据获取失败：{type(exc).__name__}: {exc}"
+
+    def get_cninfo_announcements(self, symbol: str, start_date: str, end_date: str) -> str:
+        """获取个股巨潮公告全文检索。cninfo.com.cn（POST 接口）。"""
+        import requests as _requests
+        code = self._normalize_symbol(symbol)
+        org_id = self._cninfo_orgid(code)
+        # Determine exchange column: sse for SH, szse for SZ
+        column = "sse" if code.startswith(("6", "9")) else "szse"
+        try:
+            url = "http://www.cninfo.com.cn/new/hisAnnouncement/query"
+            form_data = {
+                "pageNum": "1", "pageSize": "10",
+                "column": column, "tabName": "fulltext",
+                "plate": "", "stock": f"{code},{org_id}",
+                "searchkey": "", "secid": "",
+                "category": "", "trade": "",
+                "seDate": f"{start_date}~{end_date}",
+                "sortName": "date", "sortType": "desc",
+            }
+            headers = {
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "http://www.cninfo.com.cn/new/commonUrl/pageOfSearch?url=disclosure/list/search",
+            }
+            r = _requests.post(url, data=form_data, headers=headers, timeout=15)
+            data = r.json()
+            announcements = data.get("announcements") or []
+            if not announcements:
+                return f"{symbol} 在 {start_date}~{end_date} 无公告记录。"
+            rows = []
+            for ann in announcements[:10]:
+                title = ann.get("announcementTitle", "无标题")
+                ann_time = ann.get("announcementTime", "")
+                if isinstance(ann_time, (int, float)):
+                    from datetime import datetime as _dt
+                    date_str = _dt.fromtimestamp(ann_time / 1000).strftime("%Y-%m-%d") if ann_time > 1e10 else str(ann_time)
+                else:
+                    date_str = str(ann_time)[:10]
+                ann_id = ann.get("announcementId", "")
+                sec_code = ann.get("secCode", "")
+                url_link = f"https://static.cninfo.com.cn/{ann_id}"
+                rows.append(f"- [{date_str}] {title} ({sec_code}) {url_link}")
+            return f"{symbol} 巨潮公告（{start_date}~{end_date}，最近10条）：\n" + "\n".join(rows)
+        except Exception as exc:
+            return f"{symbol} 巨潮公告获取失败：{type(exc).__name__}: {exc}"
+
+    # 巨潮 orgId 缓存（模块级，懒加载）
+    _cninfo_org_map: dict[str, str] = {}
+
+    def _cninfo_orgid(self, code: str) -> str:
+        """Get cninfo orgId for a stock code. Uses dynamic lookup, falls back to heuristic."""
+        if code in self._cninfo_org_map:
+            return self._cninfo_org_map[code]
+        try:
+            org_map = self._cninfo_load_org_map()
+            self._cninfo_org_map.update(org_map)
+        except Exception:
+            pass
+        if code in self._cninfo_org_map:
+            return self._cninfo_org_map[code]
+        # Fallback heuristic: gssz0{code} for SZ, gssh0{code} for SH
+        market_prefix = "gssz0" if code.startswith(("0", "2", "3")) else "gssh0"
+        return f"{market_prefix}{code}"
+
+    @staticmethod
+    def _cninfo_load_org_map() -> dict[str, str]:
+        """Load cninfo orgId mapping from official szse_stock.json."""
+        import json as _json
+        import requests as _requests
+        url = "https://www.cninfo.com.cn/new/data/szse_stock.json"
+        r = _requests.get(url, timeout=15,
+                          headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.cninfo.com.cn/"})
+        r.encoding = "utf-8"
+        data = r.json()
+        org_map = {}
+        stock_list = data.get("stockList", data) if isinstance(data, dict) else data
+        for item in stock_list:
+            if not isinstance(item, dict):
+                continue
+            c = item.get("code", "")
+            oid = item.get("orgId", "")
+            if c and oid:
+                org_map[c] = oid
+        return org_map

@@ -131,6 +131,12 @@ def _ensure_user_schema() -> None:
                 conn.execute(text("ALTER TABLE users ADD COLUMN email_report_enabled BOOLEAN NOT NULL DEFAULT 1"))
             if "wecom_report_enabled" not in columns:
                 conn.execute(text("ALTER TABLE users ADD COLUMN wecom_report_enabled BOOLEAN NOT NULL DEFAULT 1"))
+            if "is_admin" not in columns:
+                conn.execute(text("ALTER TABLE users ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0"))
+            if "is_banned" not in columns:
+                conn.execute(text("ALTER TABLE users ADD COLUMN is_banned BOOLEAN NOT NULL DEFAULT 0"))
+            if "ban_reason" not in columns:
+                conn.execute(text("ALTER TABLE users ADD COLUMN ban_reason VARCHAR(500)"))
             llm_columns = {row[1] for row in conn.execute(text("PRAGMA table_info(user_llm_configs)"))}
             if "wecom_webhook_encrypted" not in llm_columns:
                 conn.execute(text("ALTER TABLE user_llm_configs ADD COLUMN wecom_webhook_encrypted TEXT"))
@@ -138,6 +144,31 @@ def _ensure_user_schema() -> None:
                 conn.execute(text("ALTER TABLE user_llm_configs ADD COLUMN default_analysts TEXT"))
     except Exception as e:
         logger.error("Failed to ensure user schema: %s", e)
+
+    # Create user_query_logs table if not exists
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS user_query_logs (
+                    id VARCHAR(36) PRIMARY KEY,
+                    user_id VARCHAR(64) NOT NULL,
+                    email VARCHAR(255),
+                    query_text TEXT,
+                    symbol VARCHAR(20),
+                    endpoint VARCHAR(128),
+                    ip_address VARCHAR(64),
+                    created_at DATETIME
+                )
+            """))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS idx_user_query_logs_user_id ON user_query_logs(user_id)"))
+            # Migrate existing tables: add endpoint + ip_address columns
+            for col, col_type in [("endpoint", "VARCHAR(128)"), ("ip_address", "VARCHAR(64)")]:
+                try:
+                    conn.execute(text(f"ALTER TABLE user_query_logs ADD COLUMN {col} {col_type}"))
+                except Exception:
+                    pass  # column already exists
+    except Exception as e:
+        logger.error("Failed to ensure user_query_logs schema: %s", e)
 
     _migrate_tokens_to_hashed()
     _migrate_api_keys_reencrypt()
@@ -324,6 +355,9 @@ class UserDB(Base):
     id = Column(String(36), primary_key=True, index=True)
     email = Column(String(255), unique=True, index=True, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
+    is_admin = Column(Boolean, default=False, nullable=False, server_default="0")
+    is_banned = Column(Boolean, default=False, nullable=False, server_default="0")
+    ban_reason = Column(String(500), nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
     last_login_at = Column(DateTime, nullable=True)
@@ -392,6 +426,7 @@ class WatchlistItemDB(Base):
     user_id = Column(String(64), index=True, nullable=False)
     symbol = Column(String(20), nullable=False)
     sort_order = Column(Integer, default=0)
+    notes = Column(String(200), default="")
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     __table_args__ = (UniqueConstraint('user_id', 'symbol', name='uq_watchlist_user_symbol'),)
@@ -452,6 +487,41 @@ class FeedbackDB(Base):
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 
 
+class SignalBacktestDB(Base):
+    """Signal accuracy backtest results for each report."""
+
+    __tablename__ = "signal_backtests"
+
+    id = Column(String(36), primary_key=True, index=True)
+    report_id = Column(String(36), index=True, nullable=False)
+    user_id = Column(String(64), index=True, nullable=True)
+    symbol = Column(String(20), index=True, nullable=False)
+    signal_date = Column(String(10), nullable=False)
+    decision = Column(String(50), nullable=True)
+    confidence = Column(Integer, nullable=True)
+    signal_price = Column(Float, nullable=True)
+    target_price = Column(Float, nullable=True)
+    stop_loss_price = Column(Float, nullable=True)
+    # Backtest results at different horizons (days)
+    price_5d = Column(Float, nullable=True)
+    return_5d = Column(Float, nullable=True)
+    correct_5d = Column(Boolean, nullable=True)
+    price_10d = Column(Float, nullable=True)
+    return_10d = Column(Float, nullable=True)
+    correct_10d = Column(Boolean, nullable=True)
+    price_20d = Column(Float, nullable=True)
+    return_20d = Column(Float, nullable=True)
+    correct_20d = Column(Boolean, nullable=True)
+    entry_date = Column(String(10), nullable=True)
+    max_drawdown_5d = Column(Float, nullable=True)
+    max_drawdown_10d = Column(Float, nullable=True)
+    max_drawdown_20d = Column(Float, nullable=True)
+    benchmark_return_5d = Column(Float, nullable=True)
+    benchmark_return_10d = Column(Float, nullable=True)
+    benchmark_return_20d = Column(Float, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
 class ImportedPortfolioPositionDB(Base):
     """Imported current holdings snapshot plus recent trade points for a symbol."""
 
@@ -480,3 +550,63 @@ class ImportedPortfolioPositionDB(Base):
     )
 
 
+class UserQueryLogDB(Base):
+    """Log of user stock queries for admin review."""
+
+    __tablename__ = "user_query_logs"
+
+    id = Column(String(36), primary_key=True)
+    user_id = Column(String(64), index=True, nullable=False)
+    email = Column(String(255), nullable=True)
+    query_text = Column(Text, nullable=True)
+    symbol = Column(String(20), nullable=True)
+    endpoint = Column(String(128), nullable=True)
+    ip_address = Column(String(64), nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class DailyBriefingDB(Base):
+    """Daily pre-market briefing generated at 9:00 AM Beijing time."""
+
+    __tablename__ = "daily_briefings"
+
+    id = Column(String(36), primary_key=True, index=True)
+    user_id = Column(String(64), index=True, nullable=False)
+    date = Column(String(10), nullable=False, index=True)
+    status = Column(String(20), default="pending", index=True)
+    error = Column(Text, nullable=True)
+    market_data = Column(JSON, nullable=True)
+    top_news = Column(JSON, nullable=True)
+    watchlist_analysis = Column(JSON, nullable=True)
+    portfolio_analysis = Column(JSON, nullable=True)
+    trading_advice = Column(JSON, nullable=True)
+    opportunity_report = Column(JSON, nullable=True)
+    sentiment_report = Column(JSON, nullable=True)
+    news_briefing = Column(JSON, nullable=True)
+    generated_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "date", name="uq_briefing_user_date"),
+    )
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "user_id": self.user_id,
+            "date": self.date,
+            "status": self.status,
+            "error": self.error,
+            "market_data": self.market_data,
+            "top_news": self.top_news,
+            "watchlist_analysis": self.watchlist_analysis,
+            "portfolio_analysis": self.portfolio_analysis,
+            "trading_advice": self.trading_advice,
+            "opportunity_report": self.opportunity_report,
+            "sentiment_report": self.sentiment_report,
+            "news_briefing": self.news_briefing,
+            "generated_at": self.generated_at.isoformat() if self.generated_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }

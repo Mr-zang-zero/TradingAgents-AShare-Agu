@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+
 import traceback
 from contextlib import asynccontextmanager
 from io import StringIO
@@ -18,6 +19,7 @@ from uuid import uuid4
 
 import logging
 import time
+
 
 # Configure standard logging to include timestamps
 logging.basicConfig(
@@ -38,10 +40,11 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_serializer
 from sqlalchemy.orm import Session
 import pandas as pd
+import numpy as np
 
-from api.database import UserDB, UserLLMConfigDB, VersionStatsDB, ReportDB, ImportedPortfolioPositionDB, FeedbackDB, SponsorDB, init_db, get_db, get_db_ctx
+from api.database import UserDB, UserLLMConfigDB, VersionStatsDB, ReportDB, ImportedPortfolioPositionDB, FeedbackDB, SponsorDB, UserQueryLogDB, init_db, get_db, get_db_ctx
 from api.job_store import get_job_store as _new_job_store
-from api.services import auth_service, portfolio_import_service, report_service, token_service, watchlist_service, scheduled_service, tracking_board_service, feedback_service, sponsor_service
+from api.services import auth_service, portfolio_import_service, report_service, token_service, watchlist_service, scheduled_service, tracking_board_service, feedback_service, sponsor_service, admin_service
 
 def _get_real_ip(request: Request) -> Optional[str]:
     """Extract real client IP, preferring Cloudflare/proxy headers."""
@@ -79,8 +82,12 @@ def _cors_allow_origins() -> list[str]:
         "http://localhost:5174",
         "http://127.0.0.1:5175",
         "http://localhost:5175",
+        "http://127.0.0.1:5176",
+        "http://localhost:5176",
         "http://127.0.0.1:5173",
         "http://localhost:5173",
+        "http://127.0.0.1:5181",
+        "http://localhost:5181",
     ]
     if not raw:
         return default_origins
@@ -258,6 +265,51 @@ async def lifespan(app: FastAPI):
     # Pre-load stock + ETF name map
     await asyncio.to_thread(_load_cn_stock_map)
     _log("Stock map pre-loaded on startup.")
+
+    # 自动检测源码变更 → 重建衍生数据（阳谱/金银手指/红绿背景）
+    try:
+        from tradingagents.yang_yin.auto_rebuild import check_and_rebuild
+        rebuilt = await asyncio.to_thread(check_and_rebuild)
+        if rebuilt:
+            _log("Data auto-rebuild completed.")
+    except Exception as exc:
+        _log(f"Data auto-rebuild skipped: {exc}")
+
+    # Pre-market briefing auto-generator (9:00 AM Beijing time on trading days)
+    @staticmethod
+    async def _briefing_scheduler():
+        import asyncio as _asyncio
+        from tradingagents.dataflows.trade_calendar import CN_TZ, is_cn_trading_day, cn_today_str as _cn_today
+
+        while True:
+            try:
+                now_cn = datetime.now(CN_TZ)
+                today_str = now_cn.strftime("%Y-%m-%d")
+                if now_cn.hour == 9 and 0 <= now_cn.minute < 5 and is_cn_trading_day(today_str):
+                    with get_db_ctx() as chk_db:
+                        admin_user = chk_db.query(UserDB).filter(UserDB.is_admin == True).first()
+                        if admin_user:
+                            from api.services import briefing_service
+                            existing = briefing_service.get_briefing(chk_db, admin_user.id, today_str)
+                            if not existing or existing.get("status") != "completed":
+                                admin_id = admin_user.id
+                                # Generate in background
+                                async def _gen():
+                                    try:
+                                        with get_db_ctx() as gdb:
+                                            await briefing_service.generate_briefing(gdb, admin_id, today_str)
+                                    except Exception as exc:
+                                        logger.error(f"[Briefing] Auto-gen failed for {today_str}: {exc}")
+                                _create_tracked_task(_gen(), label=f"Briefing auto-gen {today_str}")
+                                _log(f"[Briefing] Auto-generation triggered for {today_str}")
+                await _asyncio.sleep(60)
+            except Exception as exc:
+                logger.error(f"[Briefing Scheduler] Error: {exc}")
+                await _asyncio.sleep(60)
+
+    _create_tracked_task(_briefing_scheduler(), label="Briefing scheduler")
+
+
     yield
     _log("Shutting down: Cleaning up resources...")
     _executor.shutdown(wait=True)
@@ -299,6 +351,63 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ── 股票查询日志路径 ─────────────────────────────────────────────────────────
+_STOCK_QUERY_PREFIXES = (
+    "/v1/market/", "/v1/yang-yin/", "/v1/gold-finger/",
+    "/v1/red-green-bg/", "/v1/dapan-dianjin/", "/v1/strategy/",
+    "/v1/watchlist", "/v1/portfolio/",
+)
+
+
+async def _write_query_log(
+    user_id: str, email: str, endpoint: str,
+    query_text: str, symbol: str, ip: str,
+) -> None:
+    try:
+        with get_db_ctx() as db:
+            db.add(UserQueryLogDB(
+                id=uuid4().hex,
+                user_id=user_id,
+                email=email or None,
+                endpoint=endpoint,
+                query_text=query_text[:1024] if query_text else None,
+                symbol=symbol[:20] if symbol else None,
+                ip_address=ip or None,
+            ))
+            db.commit()
+    except Exception:
+        pass
+
+
+@app.middleware("http")
+async def _log_market_queries(request: Request, call_next):
+    response = await call_next(request)
+    if request.method != "GET":
+        return response
+    if response.status_code < 200 or response.status_code >= 300:
+        return response
+    if not request.url.path.startswith(_STOCK_QUERY_PREFIXES):
+        return response
+
+    user_id, email = "anonymous", ""
+    try:
+        import jwt as _jwt
+        from api.services.auth_service import decode_access_token
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            payload = decode_access_token(auth[7:])
+            user_id = str(payload.get("sub") or "anonymous")
+            email = payload.get("email", "") or ""
+    except Exception:
+        pass
+
+    asyncio.create_task(_write_query_log(
+        user_id=user_id, email=email, endpoint=request.url.path,
+        query_text=str(request.url.query), symbol=request.query_params.get("symbol") or "",
+        ip=_get_real_ip(request) or "",
+    ))
+    return response
 
 _executor = ThreadPoolExecutor(max_workers=int(os.getenv("TA_MAX_WORKERS", "2")))
 
@@ -366,7 +475,8 @@ def _serialize_datetime_utc(value: Optional[datetime]) -> Optional[str]:
 
 
 _cn_stock_map_loaded_at: float = 0  # timestamp of last load
-_STOCK_MAP_TTL = 7 * 86400  # 7 days
+_STOCK_MAP_TTL = 7 * 86400  # 7 days (successful load)
+_STOCK_MAP_FAIL_TTL = 300   # 5 minutes (failed load, retry sooner)
 
 
 def _load_cn_stock_map() -> Dict[str, str]:
@@ -378,14 +488,18 @@ def _load_cn_stock_map() -> Dict[str, str]:
     global _cn_stock_map, _cn_stock_reverse_map, _cn_stock_map_loaded_at
     import time as _time
     now = _time.time()
-    if _cn_stock_map is not None and (now - _cn_stock_map_loaded_at) > _STOCK_MAP_TTL:
-        _cn_stock_map = None  # expire cache
-        _cn_stock_reverse_map = None
+    if _cn_stock_map is not None:
+        ttl = _STOCK_MAP_FAIL_TTL if (not _cn_stock_map) else _STOCK_MAP_TTL
+        if (now - _cn_stock_map_loaded_at) > ttl:
+            _cn_stock_map = None  # expire cache
+            _cn_stock_reverse_map = None
     if _cn_stock_map is not None:
         return _cn_stock_map
     with _cn_stock_map_lock:
-        if _cn_stock_map is not None and (now - _cn_stock_map_loaded_at) <= _STOCK_MAP_TTL:
-            return _cn_stock_map
+        if _cn_stock_map is not None:
+            ttl = _STOCK_MAP_FAIL_TTL if (not _cn_stock_map) else _STOCK_MAP_TTL
+            if (now - _cn_stock_map_loaded_at) <= ttl:
+                return _cn_stock_map
         result: Dict[str, str] = {}
         try:
             import akshare as ak
@@ -422,6 +536,9 @@ def _load_cn_stock_map() -> Dict[str, str]:
             if _cn_stock_map is None:
                 _cn_stock_map = {}
                 _cn_stock_reverse_map = {}
+            # Set _loaded_at so we don't retry on every request; use a short
+            # cooldown (5 min) instead of the full 7-day TTL for empty cache.
+            _cn_stock_map_loaded_at = now
     return _cn_stock_map
 
 
@@ -653,9 +770,283 @@ class ChatCompletionRequest(UserContextInput):
 
 class KlineResponse(BaseModel):
     symbol: str
+    name: Optional[str] = None
     start_date: str
     end_date: str
     candles: List[Dict[str, Any]]
+
+
+class NiuxiongPoint(BaseModel):
+    date: str
+    close: float
+    decision_line: Optional[float] = None
+    bull_line: Optional[float] = None
+    bear_line: Optional[float] = None
+    orbit_line: Optional[float] = None
+    orbit_direction: Optional[int] = None
+    buy_signal: bool = False
+    sell_signal: bool = False
+
+
+class NiuxiongResponse(BaseModel):
+    symbol: str
+    name: Optional[str] = None
+    points: List[NiuxiongPoint]
+    signal: Optional[Dict[str, Any]] = None
+
+
+class GSPoint(BaseModel):
+    date: str
+    close: float
+    bb_line: Optional[float] = None
+    a_line: Optional[float] = None
+    trend_state: Optional[str] = None
+    kline_color: Optional[int] = None
+    zj_bias: Optional[float] = None
+    buy_signal: bool = False
+    sell_signal: bool = False
+
+
+class GSResponse(BaseModel):
+    symbol: str
+    name: Optional[str] = None
+    points: List[GSPoint]
+    signal: Optional[Dict[str, Any]] = None
+
+
+class RadarPoint(BaseModel):
+    date: str
+    close: float
+    radar_wave: Optional[float] = None
+    radar_avg: Optional[float] = None
+    radar_buy: bool = False
+    radar_sell: bool = False
+    radar_top: bool = False
+    radar_down: bool = False
+
+
+class RadarResponse(BaseModel):
+    symbol: str
+    name: Optional[str] = None
+    points: List[RadarPoint]
+    signal: Optional[Dict[str, Any]] = None
+
+
+class PositionPoint(BaseModel):
+    date: str
+    close: float
+    position_index: Optional[float] = None
+    zone: Optional[str] = None
+
+
+class PositionResponse(BaseModel):
+    symbol: str
+    name: Optional[str] = None
+    points: List[PositionPoint]
+    signal: Optional[Dict[str, Any]] = None
+
+
+class VolumeWashPoint(BaseModel):
+    date: str
+    close: float
+    volume: float
+    vol_wash_type: int  # 0=普通, 2=缩量洗盘, 3=温和放量, 4=放量突破
+
+
+class VolumeWashResponse(BaseModel):
+    symbol: str
+    name: Optional[str] = None
+    points: List[VolumeWashPoint]
+    signal: Optional[Dict[str, Any]] = None
+
+
+class AiGravityPoint(BaseModel):
+    date: str
+    close: float
+    ai_gravity: Optional[float] = None
+    willingness: Optional[float] = None
+    buy_signal: bool = False
+
+
+class AiGravityResponse(BaseModel):
+    symbol: str
+    name: Optional[str] = None
+    points: List[AiGravityPoint]
+    signal: Optional[Dict[str, Any]] = None
+
+
+# Fund Flow Models
+class FundFlowPoint(BaseModel):
+    date: str
+    close: float
+    main_net: Optional[float] = None
+    main_pct: Optional[float] = None
+    super_large_net: Optional[float] = None
+    large_net: Optional[float] = None
+    medium_net: Optional[float] = None
+    small_net: Optional[float] = None
+
+
+class FundFlowResponse(BaseModel):
+    symbol: str
+    name: Optional[str] = None
+    points: List[FundFlowPoint]
+    signal: Optional[Dict[str, Any]] = None
+
+
+# Bollinger Deviation Models (布林乖离)
+class BollingerDeviationPoint(BaseModel):
+    date: str
+    close: float
+    mccd: float  # 2*(C-MA20)*VOL
+    ub: Optional[float] = None   # 1.618*(UP-MA20)
+    lb: Optional[float] = None   # 1.618*(LP-MA20)
+    uub: Optional[float] = None  # 2.33*(UP-MA20)
+    llb: Optional[float] = None  # 2.33*(LP-MA20)
+    is_cross_lp: bool = False    # CROSS(C, LP) 乖离反转
+    is_warning: bool = False     # MCCD>UUB & 收阴
+
+
+class BollingerDeviationResponse(BaseModel):
+    symbol: str
+    name: Optional[str] = None
+    points: List[BollingerDeviationPoint]
+    signal: Optional[Dict[str, Any]] = None
+
+
+# Bias Analysis Models (乖离率分析)
+class BiasPoint(BaseModel):
+    date: str
+    close: float
+    ma13: float
+    bias_pct: float  # MA13乖离率%
+    zj_bias: Optional[float] = None  # 牛熊线乖离率 (a_line/bb-1)%
+
+
+class BiasStats(BaseModel):
+    mean: float
+    median: float
+    std: float
+    max_val: float
+    min_val: float
+    skewness: float
+    quantile_10: float
+    quantile_25: float
+    quantile_75: float
+    quantile_90: float
+
+
+class BiasProbabilityRow(BaseModel):
+    threshold_label: str  # e.g. "P75(>11.8%)"
+    threshold_value: float
+    day_1_pct: float  # 回撤/反弹概率%
+    day_3_pct: float
+    day_5_pct: float
+    day_10_pct: float
+    day_10_avg_ret: float  # 10日平均收益%
+    sample_count: int
+
+
+class BiasAnalysisResponse(BaseModel):
+    symbol: str
+    name: Optional[str] = None
+    start_date: str
+    end_date: str
+    total_days: int
+    stats: BiasStats
+    points: List[BiasPoint]  # 每日乖离率时序数据
+    distribution: Dict[str, int]  # {区间: 天数}
+    pullback_after_high: List[BiasProbabilityRow]  # 正向高位→回撤
+    rebound_after_low: List[BiasProbabilityRow]  # 负向低位→反弹
+    pullback_summary: str  # 结论摘要
+    rebound_summary: str
+
+
+class BiasSnapshotResponse(BaseModel):
+    """盘中实时乖离率快照"""
+    symbol: str
+    name: Optional[str] = None
+    price: float          # 当前价
+    change_pct: float     # 涨跌幅%
+    ma13: float           # MA13均线值
+    bias_pct: float       # MA13乖离率%
+    zj_bias: Optional[float] = None  # 牛熊线乖离率%
+    timestamp: str        # 行情时间
+    market_phase: str     # 交易时段: pre_open/in_session/lunch_break/post_close/closed
+
+
+# Dark Pool Analysis Models
+class DarkPoolEvent(BaseModel):
+    start: str
+    end: str
+    duration_min: float
+    direction: str  # '买' | '卖'
+    volume: int
+    base_score: int
+    quality_score: int
+    level: str  # '暗盘' | '疑似' | '低分'
+    indicators: str
+
+
+class DarkPoolDimension(BaseModel):
+    total_events: int = 0
+    high_conf_count: int = 0
+    suspected_count: int = 0
+    split_vol: int = 0
+    split_vol_pct: float = 0.0
+    active_buy_vol: int = 0
+    active_sell_vol: int = 0
+    direction: str = ''
+    events: List[DarkPoolEvent] = []
+
+
+class DarkPoolInstitutional(BaseModel):
+    inst_participation_pct: float = 0
+    inst_net_wan: float = 0
+    retail_net_wan: float = 0
+    tick_net_wan: float = 0
+    big_active_buy_wan: float = 0
+    big_active_sell_wan: float = 0
+    intent: str = ''
+
+
+class DarkPoolTail(BaseModel):
+    tail_vol_ratio_pct: float = 0
+    tail_chg_pct: float = 0
+    full_chg_pct: float = 0
+    signal: str = ''
+
+
+class DarkPoolComposite(BaseModel):
+    signals: List[str] = []
+    confidence: int = 0
+    verdict: str = ''
+    intent: str = ''
+    prediction: str = ''
+    key_facts: List[str] = []
+
+
+class DarkPoolMarket(BaseModel):
+    open: float = 0
+    high: float = 0
+    low: float = 0
+    close: float = 0
+    chg_pct: float = 0
+    total_vol: int = 0
+    total_amt_wan: float = 0
+    tick_count: int = 0
+
+
+class DarkPoolAnalysisResponse(BaseModel):
+    symbol: str
+    name: Optional[str] = None
+    date: str
+    market: Optional[DarkPoolMarket] = None
+    dim1_institutional: Optional[DarkPoolInstitutional] = None
+    dim2_tail: Optional[DarkPoolTail] = None
+    dim3_split: Optional[DarkPoolDimension] = None
+    composite: Optional[DarkPoolComposite] = None
+    error: Optional[str] = None
 
 
 # Report API Models
@@ -744,6 +1135,10 @@ class WatchlistAddRequest(BaseModel):
     symbol: Optional[str] = None
 
 
+class WatchlistUpdateRequest(BaseModel):
+    notes: Optional[str] = None
+
+
 class ScheduledBatchIdsRequest(BaseModel):
     item_ids: List[str] = Field(default_factory=list)
 
@@ -775,9 +1170,39 @@ class LatestAnnouncementResponse(BaseModel):
     announcement: Optional[AnnouncementResponse] = None
 
 
+# ─── Briefing Response Models ────────────────────────────────────────
+
+class BriefingItem(BaseModel):
+    id: str
+    date: str
+    status: str
+
+
+class BriefingListResponse(BaseModel):
+    items: List[BriefingItem]
+
+
+class BriefingDetailResponse(BaseModel):
+    id: str
+    date: str
+    status: str
+    error: Optional[str] = None
+    market_data: Optional[dict] = None
+    top_news: Optional[list] = None
+    watchlist_analysis: Optional[list] = None
+    portfolio_analysis: Optional[list] = None
+    trading_advice: Optional[dict] = None
+    opportunity_report: Optional[dict] = None
+    sentiment_report: Optional[dict] = None
+    news_briefing: Optional[dict] = None
+    generated_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
+
+
 class UserResponse(BaseModel):
     id: str
     email: str
+    is_admin: bool = False
     created_at: Optional[datetime] = None
     last_login_at: Optional[datetime] = None
     email_report_enabled: bool = True
@@ -913,6 +1338,20 @@ class UserTokenListItem(BaseModel):
 
 class UserTokenCreateRequest(BaseModel):
     name: str
+
+
+class StrategyDecisionResponse(BaseModel):
+    symbol: str
+    name: str = ""
+    market_state: str = ""
+    phase: str = ""
+    phase_reasoning: str = ""
+    effort_result: str = ""
+    checklist_score: str = ""
+    paths: dict = {}
+    final_action: str = ""
+    confidence: str = ""
+    summary: str = ""
 
 
 def _deep_merge(base: Dict[str, Any], overrides: Dict[str, Any]) -> Dict[str, Any]:
@@ -2382,7 +2821,124 @@ def _normalize_kline_df(df: pd.DataFrame) -> pd.DataFrame:
     return out.reset_index(drop=True)
 
 
-def _fetch_index_kline(symbol: str, start_date: str, end_date: str) -> List[Dict[str, Any]]:
+def _df_to_candles(df: pd.DataFrame) -> List[Dict[str, Any]]:
+    """Convert a normalized DataFrame to candle dicts."""
+    candles: List[Dict[str, Any]] = []
+    prev_close: float | None = None
+    for _, row in df.iterrows():
+        close = float(row["Close"])
+        change = float(row["Change"]) if "Change" in df.columns and pd.notna(row.get("Change")) else (close - prev_close if prev_close is not None else None)
+        change_pct = (
+            float(row["ChangePercent"])
+            if "ChangePercent" in df.columns and pd.notna(row.get("ChangePercent"))
+            else ((change / prev_close) * 100 if prev_close not in (None, 0) and change is not None else None)
+        )
+        candles.append({
+            "date": row["Date"].strftime("%Y-%m-%d"),
+            "open": float(row["Open"]),
+            "high": float(row["High"]),
+            "low": float(row["Low"]),
+            "close": close,
+            "volume": float(row["Volume"]) if "Volume" in df.columns and pd.notna(row.get("Volume")) else None,
+            "amount": float(row["Amount"]) if "Amount" in df.columns and pd.notna(row.get("Amount")) else None,
+            "change": round(change, 2) if change is not None else None,
+            "change_percent": round(change_pct, 2) if change_pct is not None else None,
+            "turnover_rate": float(row["TurnoverRate"]) if "TurnoverRate" in df.columns and pd.notna(row.get("TurnoverRate")) else None,
+        })
+        prev_close = close
+    return candles
+
+
+_KLINE_PERIOD_MAP = {
+    "daily":   {"category": 4, "akshare_period": "daily"},
+    "weekly":  {"category": 5, "akshare_period": "weekly"},
+    "monthly": {"category": 6, "akshare_period": "monthly"},
+}
+
+# 指标接口根据周期动态获取日线天数（聚合后覆盖显示范围，周线多取确保聚合后数据点足够）
+_indicator_days_map = {"daily": 500, "weekly": 700, "monthly": 1500}
+
+
+def _aggregate_daily_df(df: pd.DataFrame, period: str) -> pd.DataFrame:
+    """将日线 DataFrame 聚合为周线或月线（供指标计算使用）"""
+    if period == "daily" or df.empty:
+        return df
+
+    df = df.copy()
+    df["date"] = pd.to_datetime(df["date"] if "date" in df.columns else df.index)
+
+    if period == "weekly":
+        df["group"] = df["date"].dt.isocalendar().year.astype(str) + "-W" + df["date"].dt.isocalendar().week.astype(str).str.zfill(2)
+    else:  # monthly
+        df["group"] = df["date"].dt.strftime("%Y-%m")
+
+    agg = df.groupby("group").agg(
+        open=("open", "first"),
+        high=("high", "max"),
+        low=("low", "min"),
+        close=("close", "last"),
+        volume=("volume", "sum"),
+        # 保留每组最后一个交易日的日期，用于前端解析
+        _last_date=("date", "last"),
+    ).reset_index()
+
+    # 用最后一个交易日的 YYYY-MM-DD 格式作为日期（前端 toBusinessDay 需要）
+    agg["date"] = agg["_last_date"].dt.strftime("%Y-%m-%d")
+    agg = agg.drop(columns=["group", "_last_date"])
+    agg = agg.set_index("date")
+    return agg
+
+
+def _aggregate_candles(candles: List[Dict[str, Any]], period: str) -> List[Dict[str, Any]]:
+    """将日K线聚合为周K或月K"""
+    if not candles or period == "daily":
+        return candles
+
+    from collections import OrderedDict
+    groups: OrderedDict[str, List[Dict[str, Any]]] = OrderedDict()
+
+    for c in candles:
+        d = c["date"]
+        dt = pd.Timestamp(d)
+        if period == "weekly":
+            # ISO week: 2026-W23
+            key = f"{dt.isocalendar()[0]}-W{dt.isocalendar()[1]:02d}"
+        else:  # monthly
+            key = f"{dt.year}-{dt.month:02d}"
+        groups.setdefault(key, []).append(c)
+
+    result = []
+    for key, bars in groups.items():
+        first = bars[0]
+        last = bars[-1]
+        high = max(b["high"] for b in bars)
+        low = min(b["low"] for b in bars)
+        volume = sum(b["volume"] for b in bars if b.get("volume") is not None) or None
+        amount = sum(b["amount"] for b in bars if b.get("amount") is not None) or None
+        prev_close = result[-1]["close"] if result else None
+        close = last["close"]
+        change = close - prev_close if prev_close is not None else None
+        change_pct = (change / prev_close * 100) if prev_close not in (None, 0) and change is not None else None
+        result.append({
+            "date": last["date"],
+            "open": first["open"],
+            "high": high,
+            "low": low,
+            "close": close,
+            "volume": volume,
+            "amount": amount,
+            "change": round(change, 2) if change is not None else None,
+            "change_percent": round(change_pct, 2) if change_pct is not None else None,
+            "turnover_rate": None,
+        })
+    return result
+
+
+_index_kline_cache: Dict[str, tuple] = {}
+_INDEX_KLINE_CACHE_TTL = 60  # seconds
+
+
+def _fetch_index_kline(symbol: str, start_date: str, end_date: str, period: str = "daily") -> List[Dict[str, Any]]:
     import akshare as ak  # type: ignore
 
     symbol_key = symbol.upper()
@@ -2390,11 +2946,41 @@ def _fetch_index_kline(symbol: str, start_date: str, end_date: str) -> List[Dict
     if not vendor_symbol:
         return []
 
+    # 缓存 key: symbol + start + end + period
+    cache_key = f"{symbol_key}:{start_date}:{end_date}:{period}"
+    now = time.time()
+    # 盘中（end_date=今天）缩短缓存至5s，确保刷新能看到最新价
+    cache_ttl = 5 if end_date == cn_today_str() else _INDEX_KLINE_CACHE_TTL
+    cached = _index_kline_cache.get(cache_key)
+    if cached and now - cached[0] < cache_ttl:
+        return cached[1]
+
     yyyymmdd_start = start_date.replace("-", "")
     yyyymmdd_end = end_date.replace("-", "")
-    last_exc: Exception | None = None
 
-    for fetcher in (
+    # Tushare 最快（~0.1s），优先使用
+    def _fetch_tushare_index():
+        import tushare as ts
+        token = os.environ.get("TUSHARE_TOKEN", "23651a8611b00bf491c7378d81d0bc6265543153530194be989e6ada")
+        ts.set_token(token)
+        pro = ts.pro_api()
+        raw = pro.index_daily(ts_code=symbol_key, start_date=yyyymmdd_start, end_date=yyyymmdd_end)
+        if raw is None or raw.empty:
+            return None
+        raw = raw.rename(columns={"trade_date": "Date", "vol": "Volume", "close": "Close",
+                                   "open": "Open", "high": "High", "low": "Low",
+                                   "amount": "Amount", "change": "Change", "pct_chg": "ChangePercent"})
+        raw["Date"] = pd.to_datetime(raw["Date"], format="%Y%m%d")
+        return raw
+
+    fetchers = (
+        _fetch_tushare_index,
+        lambda: ak.stock_zh_a_hist_tx(
+            symbol=vendor_symbol,
+            start_date=yyyymmdd_start,
+            end_date=yyyymmdd_end,
+            adjust="qfq",
+        ),
         lambda: ak.stock_zh_index_daily_em(
             symbol=vendor_symbol,
             start_date=yyyymmdd_start,
@@ -2407,7 +2993,9 @@ def _fetch_index_kline(symbol: str, start_date: str, end_date: str) -> List[Dict
             start_date=yyyymmdd_start,
             end_date=yyyymmdd_end,
         ),
-    ):
+    )
+
+    for fetcher in fetchers:
         try:
             raw_df = fetcher()
             df = _normalize_kline_df(raw_df)
@@ -2441,7 +3029,90 @@ def _fetch_index_kline(symbol: str, start_date: str, end_date: str) -> List[Dict
                     }
                 )
                 prev_close = close
-            return candles
+            # 盘中补充：若 end_date 是今天且数据最新日期 < 今天，从 eastmoney 拉取盘中K线
+            today_str = cn_today_str()
+            if end_date == today_str:
+                last_date = candles[-1]["date"] if candles else None
+                if last_date and last_date < today_str:
+                    try:
+                        intra_df = ak.stock_zh_index_daily_em(
+                            symbol=vendor_symbol,
+                            start_date=today_str.replace("-", ""),
+                            end_date=today_str.replace("-", ""),
+                        )
+                        intra = _normalize_kline_df(intra_df)
+                        if not intra.empty:
+                            intra_row = intra.iloc[-1]
+                            intra_date = intra_row["Date"].strftime("%Y-%m-%d") if hasattr(intra_row["Date"], "strftime") else str(intra_row["Date"])[:10]
+                            if intra_date == today_str:
+                                prev_close = candles[-1]["close"] if candles else None
+                                intra_close = float(intra_row["Close"])
+                                intra_change = intra_close - prev_close if prev_close is not None else None
+                                intra_change_pct = (intra_change / prev_close * 100) if prev_close not in (None, 0) and intra_change is not None else None
+                                candles.append({
+                                    "date": intra_date,
+                                    "open": float(intra_row["Open"]),
+                                    "high": float(intra_row["High"]),
+                                    "low": float(intra_row["Low"]),
+                                    "close": intra_close,
+                                    "volume": float(intra_row["Volume"]) if "Volume" in intra.columns and pd.notna(intra_row.get("Volume")) else None,
+                                    "amount": float(intra_row["Amount"]) if "Amount" in intra.columns and pd.notna(intra_row.get("Amount")) else None,
+                                    "change": intra_change,
+                                    "change_percent": intra_change_pct,
+                                    "turnover_rate": None,
+                                })
+                                # 盘中缓存缩短至30s，确保刷新后能看到最新价
+                                _index_kline_cache[cache_key] = (now, _aggregate_candles(candles, period))
+                                # 清理过期缓存
+                                if len(_index_kline_cache) > 100:
+                                    expired_k = [k for k, (t, _) in _index_kline_cache.items() if now - t >= _INDEX_KLINE_CACHE_TTL]
+                                    for k in expired_k:
+                                        _index_kline_cache.pop(k, None)
+                                return _aggregate_candles(candles, period)
+                    except Exception:
+                        pass
+                    # Sina 实时快照兜底：eastmoney 盘中数据不可用时（如午盘休市）
+                    last_candle_date = candles[-1]["date"] if candles else None
+                    if not last_candle_date or last_candle_date < today_str:
+                        try:
+                            import urllib.request, re
+                            sina_sym = vendor_symbol
+                            url = f"http://hq.sinajs.cn/list={sina_sym}"
+                            req = urllib.request.Request(url, headers={"Referer": "https://finance.sina.com.cn", "User-Agent": "Mozilla/5.0"})
+                            with urllib.request.urlopen(req, timeout=8) as resp:
+                                body = resp.read().decode("gbk")
+                            m = re.search(r'hq_str_\w+="(.+)"', body)
+                            if m:
+                                parts = m.group(1).split(",")
+                                if len(parts) >= 6 and float(parts[3]) > 0:
+                                    prev_c = candles[-1]["close"] if candles else None
+                                    sn_close = float(parts[3])
+                                    sn_change = sn_close - prev_c if prev_c is not None else None
+                                    sn_change_pct = (sn_change / prev_c * 100) if prev_c not in (None, 0) and sn_change is not None else None
+                                    sn_vol = float(parts[8]) / 100 if len(parts) >= 9 and parts[8] else None
+                                    candles.append({
+                                        "date": today_str,
+                                        "open": float(parts[1]),
+                                        "high": float(parts[4]),
+                                        "low": float(parts[5]),
+                                        "close": sn_close,
+                                        "volume": sn_vol,
+                                        "amount": None,
+                                        "change": sn_change,
+                                        "change_percent": sn_change_pct,
+                                        "turnover_rate": None,
+                                    })
+                        except Exception:
+                            pass
+
+            result = _aggregate_candles(candles, period)
+            _index_kline_cache[cache_key] = (now, result)
+            # 清理过期缓存
+            if len(_index_kline_cache) > 100:
+                expired = [k for k, (t, _) in _index_kline_cache.items() if now - t >= _INDEX_KLINE_CACHE_TTL]
+                for k in expired:
+                    _index_kline_cache.pop(k, None)
+            return result
         except Exception as exc:
             last_exc = exc
             continue
@@ -2509,15 +3180,17 @@ def get_kline(
     symbol: str,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
+    period: Optional[str] = "daily",
 ) -> KlineResponse:
+    period = period if period in _KLINE_PERIOD_MAP else "daily"
     end = end_date or cn_today_str()
     if start_date:
         start = start_date
     else:
-        start = (datetime.strptime(end, "%Y-%m-%d") - timedelta(days=120)).strftime("%Y-%m-%d")
+        start = (datetime.strptime(end, "%Y-%m-%d") - timedelta(days=365)).strftime("%Y-%m-%d")
 
     if _is_cn_index_symbol(symbol):
-        candles = _fetch_index_kline(symbol, start, end)
+        candles = _fetch_index_kline(symbol, start, end, period=period)
     else:
         # Normalize symbol (convert "阳光电源" -> "300274.SZ")
         original = symbol
@@ -2530,21 +3203,722 @@ def get_kline(
                     f"expected formats: '300394.SZ' / 'AAPL' / '00700.HK'"
                 ),
             )
-        config = _build_runtime_config({})
-        set_config(config)
-        raw = route_to_vendor("get_stock_data", symbol, start, end)
-        candles = _parse_stock_csv(raw)
+        if period != "daily":
+            # Non-daily: fetch daily data (含盘中实时) then aggregate locally
+            from tradingagents.indicators import fetch_realtime_data
+            days = max(250, (pd.Timestamp(end) - pd.Timestamp(start)).days + 30)
+            candles = []
+            try:
+                df = fetch_realtime_data(symbol, days=days, period="daily")
+                if not df.empty:
+                    daily_candles = []
+                    for idx, row in df.iterrows():
+                        daily_candles.append({
+                            "date": idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10],
+                            "open": float(row["open"]),
+                            "high": float(row["high"]),
+                            "low": float(row["low"]),
+                            "close": float(row["close"]),
+                            "volume": int(row["volume"]) if pd.notna(row.get("volume")) else None,
+                            "amount": float(row["amount"]) if "amount" in row.index and pd.notna(row.get("amount")) else None,
+                            "turnover_rate": round(float(row["turnover_rate"]) * 100, 2) if "turnover_rate" in row.index and pd.notna(row.get("turnover_rate")) else None,
+                        })
+                    daily_candles = [c for c in daily_candles if start <= c["date"] <= end]
+                    candles = _aggregate_candles(daily_candles, period)
+            except Exception as e:
+                _log(f"[kline] weekly/monthly fetch_realtime_data failed for {symbol}: {type(e).__name__}: {e}")
+            # Fallback: try akshare
+            if not candles:
+                import akshare as ak  # type: ignore
+                code = symbol.split(".")[0]
+                akshare_period = _KLINE_PERIOD_MAP[period]["akshare_period"]
+                try:
+                    raw_df = ak.stock_zh_a_hist(symbol=code, period=akshare_period, start_date=start.replace("-", ""), end_date=end.replace("-", ""), adjust="qfq")
+                    df = _normalize_kline_df(raw_df)
+                    if not df.empty:
+                        candles = _df_to_candles(df)
+                except Exception:
+                    pass
+        else:
+            # Daily: use fetch_realtime_data (3-level fallback + turnover_rate)
+            from tradingagents.indicators import fetch_realtime_data
+            days = max(250, (pd.Timestamp(end) - pd.Timestamp(start)).days + 30)
+            try:
+                df = fetch_realtime_data(symbol, days=days, period="daily")
+                if not df.empty:
+                    # Convert to candle dicts
+                    candles = []
+                    prev_close = None
+                    for idx, row in df.iterrows():
+                        close = float(row["close"])
+                        candle: dict = {
+                            "date": idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10],
+                            "open": float(row["open"]),
+                            "high": float(row["high"]),
+                            "low": float(row["low"]),
+                            "close": close,
+                            "volume": int(row["volume"]) if pd.notna(row.get("volume")) else None,
+                            "amount": float(row["amount"]) if "amount" in row.index and pd.notna(row.get("amount")) else None,
+                            "turnover_rate": round(float(row["turnover_rate"]) * 100, 2) if "turnover_rate" in row.index and pd.notna(row.get("turnover_rate")) else None,
+                        }
+                        # 统一用前一根复权收盘价计算涨跌幅，避免来源pre_close与复权价不一致
+                        if prev_close is not None:
+                            chg = close - prev_close
+                            candle["change"] = round(chg, 2)
+                            candle["change_percent"] = round(chg / prev_close * 100, 2)
+                        candles.append(candle)
+                        prev_close = close
+                    # Filter to requested date range
+                    candles = [c for c in candles if start <= c["date"] <= end]
+            except Exception as e:
+                _log(f"[kline] fetch_realtime_data daily failed for {symbol}: {type(e).__name__}: {e}")
+            if not candles:
+                config = _build_runtime_config({})
+                set_config(config)
+                raw = route_to_vendor("get_stock_data", symbol, start, end)
+                candles = _parse_stock_csv(raw)
     if not candles:
         raise HTTPException(status_code=404, detail="no kline data")
+    # 获取股票中文名称
+    stock_name = None
+    try:
+        from tradingagents.indicators import fetch_realtime_quote
+        quote = fetch_realtime_quote(symbol)
+        stock_name = quote.get("name")
+    except Exception:
+        pass
     return KlineResponse(
         symbol=symbol,
+        name=stock_name,
         start_date=start,
         end_date=end,
         candles=candles,
     )
 
 
-def _normalize_ths_code(code: str) -> str:
+@app.get("/v1/market/niuxiong", response_model=NiuxiongResponse)
+def get_niuxiong(
+    symbol: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    period: Optional[str] = "daily",
+) -> NiuxiongResponse:
+    """牛熊线高阶指标接口"""
+    from tradingagents.indicators import calculate_niuxiong_line, get_signal, fetch_realtime_data, fetch_realtime_quote
+
+    period = period if period in _KLINE_PERIOD_MAP else "daily"
+    if start_date and end_date:
+        days = max(250, (pd.Timestamp(end_date) - pd.Timestamp(start_date)).days + 60)
+    else:
+        days = _indicator_days_map.get(period, 250)
+
+    try:
+        df = fetch_realtime_data(symbol, days=days, period=period)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"数据获取失败: {e}")
+
+    # 非日线：先聚合成周/月线，再计算指标（与通达信/同花顺一致）
+    if period != "daily":
+        df = _aggregate_daily_df(df, period)
+        df.index = pd.to_datetime(df.index)
+    result = calculate_niuxiong_line(df)
+    signal = get_signal(result)
+
+    # Convert numpy/pandas types to native Python for JSON serialization
+    def _to_native(obj):
+        if isinstance(obj, dict):
+            return {k: _to_native(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_to_native(v) for v in obj]
+        if isinstance(obj, (np.bool_,)):
+            return bool(obj)
+        if isinstance(obj, (np.integer,)):
+            return int(obj)
+        if isinstance(obj, (np.floating,)):
+            return float(obj)
+        if isinstance(obj, pd.Timestamp):
+            return obj.strftime("%Y-%m-%d %H:%M:%S")
+        return obj
+
+    signal = _to_native(signal)
+
+    # Filter by date range if provided
+    if start_date:
+        result = result[result.index >= start_date]
+    if end_date:
+        # Use end-of-day to include today's bar (index has timestamps like 15:00:00)
+        end_dt = pd.Timestamp(end_date) + pd.Timedelta(hours=23, minutes=59, seconds=59)
+        result = result[result.index <= end_dt]
+
+    points = []
+    for idx, row in result.iterrows():
+        date_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10]
+        points.append(NiuxiongPoint(
+            date=date_str,
+            close=float(row["close"]),
+            decision_line=round(float(row["decision_line"]), 2) if pd.notna(row["decision_line"]) else None,
+            bull_line=round(float(row["bull_line"]), 2) if pd.notna(row.get("bull_line", np.nan)) else None,
+            bear_line=round(float(row["bear_line"]), 2) if pd.notna(row.get("bear_line", np.nan)) else None,
+            orbit_line=round(float(row["orbit_line"]), 2) if pd.notna(row.get("orbit_line", np.nan)) else None,
+            orbit_direction=int(row["orbit_direction"]) if pd.notna(row.get("orbit_direction", np.nan)) else None,
+            buy_signal=bool(row.get("buy_signal", False)),
+            sell_signal=bool(row.get("sell_signal", False)),
+        ))
+
+    # Get stock name from quote
+    name = None
+    try:
+        quote = fetch_realtime_quote(symbol)
+        name = quote.get("name")
+    except Exception:
+        pass
+
+    return NiuxiongResponse(
+        symbol=symbol,
+        name=name,
+        points=points,
+        signal=signal,
+    )
+
+
+@app.get("/v1/market/gs-strategy", response_model=GSResponse)
+def get_gs_strategy(
+    symbol: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    period: Optional[str] = "daily",
+) -> GSResponse:
+    """GS策略指标接口"""
+    from tradingagents.indicators import calculate_gs_strategy, get_gs_signal, fetch_realtime_data, fetch_realtime_quote
+
+    period = period if period in _KLINE_PERIOD_MAP else "daily"
+    if start_date and end_date:
+        days = max(250, (pd.Timestamp(end_date) - pd.Timestamp(start_date)).days + 60)
+    else:
+        days = _indicator_days_map.get(period, 250)
+
+    try:
+        df = fetch_realtime_data(symbol, days=days, period=period)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"数据获取失败: {e}")
+
+    if period != "daily":
+        df = _aggregate_daily_df(df, period)
+        df.index = pd.to_datetime(df.index)
+    result = calculate_gs_strategy(df)
+    signal = get_gs_signal(result)
+
+    def _to_native(obj):
+        if isinstance(obj, dict):
+            return {k: _to_native(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_to_native(v) for v in obj]
+        if isinstance(obj, (np.bool_,)):
+            return bool(obj)
+        if isinstance(obj, (np.integer,)):
+            return int(obj)
+        if isinstance(obj, (np.floating,)):
+            return float(obj)
+        if isinstance(obj, pd.Timestamp):
+            return obj.strftime("%Y-%m-%d %H:%M:%S")
+        return obj
+
+    signal = _to_native(signal)
+
+    if start_date:
+        result = result[result.index >= start_date]
+    if end_date:
+        end_dt = pd.Timestamp(end_date) + pd.Timedelta(hours=23, minutes=59, seconds=59)
+        result = result[result.index <= end_dt]
+
+    points = []
+    for idx, row in result.iterrows():
+        date_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10]
+        # trend_state: K=多头(1), P=空头(2)
+        if row.get('gs_tcy', False):
+            trend = "强势上涨"
+        elif row.get('gs_tzk', False):
+            trend = "温和上涨"
+        elif row.get('gs_tkc', False):
+            trend = "强势下跌"
+        elif row.get('gs_tzd', False):
+            trend = "温和下跌"
+        elif row.get('gs_k', False):
+            trend = "多头"
+        elif row.get('gs_p', False):
+            trend = "空头"
+        else:
+            trend = "未知"
+
+        points.append(GSPoint(
+            date=date_str,
+            close=float(row["close"]),
+            bb_line=round(float(row["gs_bb"]), 2) if pd.notna(row["gs_bb"]) else None,
+            a_line=round(float(row["gs_a"]), 2) if pd.notna(row["gs_a"]) else None,
+            trend_state=trend,
+            kline_color=int(row["gs_kline_color"]),
+            zj_bias=round(float(row["gs_zj"]), 2) if pd.notna(row.get("gs_zj", np.nan)) else None,
+            buy_signal=bool(row.get("gs_buy", False)),
+            sell_signal=bool(row.get("gs_sell", False)),
+        ))
+
+    name = None
+    try:
+        quote = fetch_realtime_quote(symbol)
+        name = quote.get("name")
+    except Exception:
+        pass
+
+    return GSResponse(
+        symbol=symbol,
+        name=name,
+        points=points,
+        signal=signal,
+    )
+
+
+@app.get("/v1/market/radar", response_model=RadarResponse)
+def get_radar(
+    symbol: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    period: Optional[str] = "daily",
+) -> RadarResponse:
+    """主力趋势雷达指标接口"""
+    from tradingagents.indicators import calculate_radar_indicator, get_radar_signal, fetch_realtime_data, fetch_realtime_quote
+
+    period = period if period in _KLINE_PERIOD_MAP else "daily"
+    if start_date and end_date:
+        days = max(250, (pd.Timestamp(end_date) - pd.Timestamp(start_date)).days + 60)
+    else:
+        days = _indicator_days_map.get(period, 250)
+
+    try:
+        df = fetch_realtime_data(symbol, days=days, period=period)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"数据获取失败: {e}")
+
+    try:
+        if period != "daily":
+            df = _aggregate_daily_df(df, period)
+            df.index = pd.to_datetime(df.index)
+
+        # 保存日期索引，重置索引避免重复日期索引导致 pandas align 错误
+        dates = df.index.to_series().reset_index(drop=True)
+        df = df.reset_index(drop=True)
+
+        result = calculate_radar_indicator(df)
+        signal = get_radar_signal(result)
+    except Exception as e:
+        import traceback
+        raise HTTPException(status_code=500, detail=f"指标计算失败: {type(e).__name__}: {e} -- {traceback.format_exc()[-300:]}")
+
+    def _to_native(obj):
+        if isinstance(obj, dict):
+            return {k: _to_native(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_to_native(v) for v in obj]
+        if isinstance(obj, (np.bool_,)):
+            return bool(obj)
+        if isinstance(obj, (np.integer,)):
+            return int(obj)
+        if isinstance(obj, (np.floating,)):
+            return float(obj)
+        if isinstance(obj, pd.Timestamp):
+            return obj.strftime("%Y-%m-%d %H:%M:%S")
+        return obj
+
+    signal = _to_native(signal)
+
+    # 使用保存的日期进行过滤（聚合后索引是字符串，统一转 Timestamp 比较）
+    dates_dt = pd.to_datetime(dates)
+    if start_date:
+        mask = dates_dt >= pd.Timestamp(start_date)
+        result = result[mask.values].reset_index(drop=True)
+        dates = dates[mask.values].reset_index(drop=True)
+        dates_dt = dates_dt[mask.values].reset_index(drop=True)
+    if end_date:
+        end_dt = pd.Timestamp(end_date) + pd.Timedelta(hours=23, minutes=59, seconds=59)
+        mask = dates_dt <= end_dt
+        result = result[mask.values].reset_index(drop=True)
+        dates = dates[mask.values].reset_index(drop=True)
+
+    points = []
+    for i, (_, row) in enumerate(result.iterrows()):
+        dt = dates.iloc[i]
+        date_str = dt.strftime("%Y-%m-%d") if hasattr(dt, "strftime") else str(dt)[:10]
+        points.append(RadarPoint(
+            date=date_str,
+            close=float(row["close"]),
+            radar_wave=round(float(row["radar_wave"]), 2) if pd.notna(row["radar_wave"]) else None,
+            radar_avg=round(float(row["radar_avg"]), 2) if pd.notna(row["radar_avg"]) else None,
+            radar_buy=bool(row.get("radar_buy", False)),
+            radar_sell=bool(row.get("radar_sell", False)),
+            radar_top=bool(row.get("radar_top", False)),
+            radar_down=bool(row.get("radar_down", False)),
+        ))
+
+    name = None
+    try:
+        quote = fetch_realtime_quote(symbol)
+        name = quote.get("name")
+    except Exception:
+        pass
+
+    return RadarResponse(
+        symbol=symbol,
+        name=name,
+        points=points,
+        signal=signal,
+    )
+
+
+@app.get("/v1/market/position", response_model=PositionResponse)
+def get_position(
+    symbol: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    period: Optional[str] = "daily",
+) -> PositionResponse:
+    """超买超卖位置指标接口"""
+    from tradingagents.indicators import calculate_position_index, get_position_signal, fetch_realtime_data, fetch_realtime_quote
+
+    period = period if period in _KLINE_PERIOD_MAP else "daily"
+    if start_date and end_date:
+        days = max(250, (pd.Timestamp(end_date) - pd.Timestamp(start_date)).days + 60)
+    else:
+        days = _indicator_days_map.get(period, 250)
+
+    try:
+        df = fetch_realtime_data(symbol, days=days, period=period)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"数据获取失败: {e}")
+
+    if period != "daily":
+        df = _aggregate_daily_df(df, period)
+        df.index = pd.to_datetime(df.index)
+
+    # 滚动周期：日线14，周线3（≈14周≈日线14*5/7），月线1（≈14月≈日线14/30*12）
+    pos_period = {"daily": 14, "weekly": 18, "monthly": 36}.get(period, 14)
+    result = calculate_position_index(df, period=pos_period)
+    signal = get_position_signal(result)
+
+    def _to_native(obj):
+        if isinstance(obj, dict):
+            return {k: _to_native(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_to_native(v) for v in obj]
+        if isinstance(obj, (np.bool_,)):
+            return bool(obj)
+        if isinstance(obj, (np.integer,)):
+            return int(obj)
+        if isinstance(obj, (np.floating,)):
+            return float(obj)
+        if isinstance(obj, pd.Timestamp):
+            return obj.strftime("%Y-%m-%d %H:%M:%S")
+        return obj
+
+    signal = _to_native(signal)
+
+    if start_date:
+        result = result[result.index >= start_date]
+    if end_date:
+        end_dt = pd.Timestamp(end_date) + pd.Timedelta(hours=23, minutes=59, seconds=59)
+        result = result[result.index <= end_dt]
+
+    points = []
+    for idx, row in result.iterrows():
+        date_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10]
+        points.append(PositionPoint(
+            date=date_str,
+            close=float(row["close"]),
+            position_index=round(float(row["position_index"]), 2) if pd.notna(row["position_index"]) else None,
+            zone=row.get("zone", "unknown"),
+        ))
+
+    name = None
+    try:
+        quote = fetch_realtime_quote(symbol)
+        name = quote.get("name")
+    except Exception:
+        pass
+
+    return PositionResponse(
+        symbol=symbol,
+        name=name,
+        points=points,
+        signal=signal,
+    )
+
+
+@app.get("/v1/market/volume-wash", response_model=VolumeWashResponse)
+def get_volume_wash(
+    symbol: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    period: Optional[str] = "daily",
+) -> VolumeWashResponse:
+    """成交量洗盘指标接口"""
+    from tradingagents.indicators import calculate_volume_wash, get_volume_wash_signal, fetch_realtime_data, fetch_realtime_quote
+
+    period = period if period in _KLINE_PERIOD_MAP else "daily"
+    if start_date and end_date:
+        days = max(250, (pd.Timestamp(end_date) - pd.Timestamp(start_date)).days + 60)
+    else:
+        days = _indicator_days_map.get(period, 250)
+
+    try:
+        df = fetch_realtime_data(symbol, days=days, period=period)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"数据获取失败: {e}")
+
+    if period != "daily":
+        df = _aggregate_daily_df(df, period)
+        df.index = pd.to_datetime(df.index)
+
+    result = calculate_volume_wash(df)
+    signal = get_volume_wash_signal(result)
+
+    def _to_native(obj):
+        if isinstance(obj, dict):
+            return {k: _to_native(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_to_native(v) for v in obj]
+        if isinstance(obj, (np.bool_,)):
+            return bool(obj)
+        if isinstance(obj, (np.integer,)):
+            return int(obj)
+        if isinstance(obj, (np.floating,)):
+            return float(obj)
+        if isinstance(obj, pd.Timestamp):
+            return obj.strftime("%Y-%m-%d %H:%M:%S")
+        return obj
+
+    signal = _to_native(signal)
+
+    if start_date:
+        result = result[result.index >= start_date]
+    if end_date:
+        end_dt = pd.Timestamp(end_date) + pd.Timedelta(hours=23, minutes=59, seconds=59)
+        result = result[result.index <= end_dt]
+
+    points = []
+    for idx, row in result.iterrows():
+        date_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10]
+        points.append(VolumeWashPoint(
+            date=date_str,
+            close=float(row["close"]),
+            volume=float(row["volume"]),
+            vol_wash_type=int(row["vol_wash_type"]),
+        ))
+
+    name = None
+    try:
+        quote = fetch_realtime_quote(symbol)
+        name = quote.get("name")
+    except Exception:
+        pass
+
+    return VolumeWashResponse(
+        symbol=symbol,
+        name=name,
+        points=points,
+        signal=signal,
+    )
+
+
+@app.get("/v1/market/ai-gravity", response_model=AiGravityResponse)
+def get_ai_gravity(
+    symbol: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    period: Optional[str] = "daily",
+) -> AiGravityResponse:
+    """AI引力波指标接口"""
+    from tradingagents.indicators import calculate_ai_gravity, get_ai_gravity_signal, fetch_realtime_quote
+
+    try:
+        result = calculate_ai_gravity(symbol, days=250)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"数据获取失败: {e}")
+
+    if result.empty:
+        raise HTTPException(status_code=404, detail="无数据")
+
+    signal = get_ai_gravity_signal(result)
+
+    def _to_native(obj):
+        if isinstance(obj, dict):
+            return {k: _to_native(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_to_native(v) for v in obj]
+        if isinstance(obj, (np.bool_,)):
+            return bool(obj)
+        if isinstance(obj, (np.integer,)):
+            return int(obj)
+        if isinstance(obj, (np.floating,)):
+            return float(obj)
+        if isinstance(obj, pd.Timestamp):
+            return obj.strftime("%Y-%m-%d %H:%M:%S")
+        return obj
+
+    signal = _to_native(signal)
+
+    if start_date:
+        result = result[result.index >= start_date]
+    if end_date:
+        end_dt = pd.Timestamp(end_date) + pd.Timedelta(hours=23, minutes=59, seconds=59)
+        result = result[result.index <= end_dt]
+
+    points = []
+    for idx, row in result.iterrows():
+        date_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10]
+        points.append(AiGravityPoint(
+            date=date_str,
+            close=float(row["close"]),
+            ai_gravity=round(float(row["ai_gravity"]), 2) if pd.notna(row["ai_gravity"]) else 0,
+            willingness=round(float(row["willingness"]), 2) if pd.notna(row["willingness"]) else 0,
+            buy_signal=bool(row["buy_signal"]),
+        ))
+
+    name = None
+    try:
+        quote = fetch_realtime_quote(symbol)
+        name = quote.get("name")
+    except Exception:
+        pass
+
+    return AiGravityResponse(
+        symbol=symbol,
+        name=name,
+        points=points,
+        signal=signal,
+    )
+
+
+@app.get("/v1/market/fund-flow", response_model=FundFlowResponse)
+def get_fund_flow(
+    symbol: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    period: Optional[str] = "daily",
+) -> FundFlowResponse:
+    """每日主力资金流向接口（Tushare 主力 + akshare/baostock 回退）"""
+    from datetime import datetime, timedelta
+    from tradingagents.indicators import fetch_realtime_data, fetch_realtime_quote
+
+    period = period if period in _KLINE_PERIOD_MAP else "daily"
+    days = _indicator_days_map.get(period, 500)
+    end = datetime.now()
+    start = end - timedelta(days=days + 30)
+
+    code = symbol.replace(".SH", "").replace(".SZ", "").replace(".BJ", "")
+    suffix = ".SH" if code[:1] in ("5", "6", "9") else ".SZ"
+    ts_code = code + suffix
+
+    df = pd.DataFrame()
+
+    # ── 方案1: Tushare moneyflow ──
+    try:
+        import tushare as ts
+        token = os.environ.get("TUSHARE_TOKEN", "23651a8611b00bf491c7378d81d0bc6265543153530194be989e6ada")
+        ts.set_token(token)
+        pro = ts.pro_api()
+        mf = pro.moneyflow(
+            ts_code=ts_code,
+            start_date=start.strftime("%Y%m%d"),
+            end_date=end.strftime("%Y%m%d"),
+        )
+        if mf is not None and not mf.empty:
+            mf["trade_date"] = pd.to_datetime(mf["trade_date"], format="%Y%m%d")
+            mf = mf.sort_values("trade_date").set_index("trade_date")
+            mf.index.name = "date"
+            for col in ["buy_elg_amount", "sell_elg_amount", "buy_lg_amount", "sell_lg_amount",
+                        "buy_md_amount", "sell_md_amount", "buy_sm_amount", "sell_sm_amount"]:
+                mf[col] = pd.to_numeric(mf[col], errors="coerce").fillna(0)
+            mf["main_net"] = (mf["buy_elg_amount"] + mf["buy_lg_amount"]) - (mf["sell_elg_amount"] + mf["sell_lg_amount"])
+            mf["super_large_net"] = mf["buy_elg_amount"] - mf["sell_elg_amount"]
+            mf["large_net"] = mf["buy_lg_amount"] - mf["sell_lg_amount"]
+            mf["medium_net"] = mf["buy_md_amount"] - mf["sell_md_amount"]
+            mf["small_net"] = mf["buy_sm_amount"] - mf["sell_sm_amount"]
+            # 主力净占比 = 主力净额 / 成交额
+            total_trade = mf["buy_elg_amount"] + mf["sell_elg_amount"] + mf["buy_lg_amount"] + mf["sell_lg_amount"] + mf["buy_md_amount"] + mf["sell_md_amount"] + mf["buy_sm_amount"] + mf["sell_sm_amount"]
+            # 成交额实际上是双向的，这里算的不对。简化为用总买卖的一半近似成交额
+            mf["main_pct"] = (mf["main_net"] / (total_trade / 2) * 100).round(4)
+            mf["main_pct"] = mf["main_pct"].replace([float("inf"), float("-inf")], None)
+            df = mf[["main_net", "main_pct", "super_large_net", "large_net", "medium_net", "small_net"]].copy()
+    except Exception:
+        pass
+
+    # ── 方案2: akshare 回退 ──
+    if df.empty:
+        try:
+            import akshare as ak
+            market = "sh" if code[:1] in ("5", "6", "9") else "sz"
+            raw_df = ak.stock_individual_fund_flow(stock=code, market=market)
+            if raw_df is not None and not raw_df.empty:
+                col_map = {
+                    "日期": "date", "收盘价": "close",
+                    "主力净流入-净额": "main_net", "主力净流入-净占比": "main_pct",
+                    "超大单净流入-净额": "super_large_net", "大单净流入-净额": "large_net",
+                    "中单净流入-净额": "medium_net", "小单净流入-净额": "small_net",
+                }
+                available = {k: v for k, v in col_map.items() if k in raw_df.columns}
+                raw_df = raw_df.rename(columns=available)
+                raw_df["date"] = pd.to_datetime(raw_df["date"])
+                raw_df = raw_df.set_index("date").sort_index()
+                for col_name in ["close", "main_net", "main_pct", "super_large_net", "large_net", "medium_net", "small_net"]:
+                    if col_name in raw_df.columns:
+                        raw_df[col_name] = pd.to_numeric(raw_df[col_name], errors="coerce")
+                df = raw_df[["main_net", "main_pct", "super_large_net", "large_net", "medium_net", "small_net"]].copy()
+        except Exception:
+            pass
+
+    if df.empty:
+        raise HTTPException(status_code=404, detail="无资金流数据")
+
+    # ── 补充收盘价 ──
+    try:
+        price_df = fetch_realtime_data(symbol, days=days, period="daily")
+        if price_df is not None and not price_df.empty and "close" in price_df.columns:
+            df["close"] = price_df["close"]
+    except Exception:
+        df["close"] = 0
+
+    if start_date:
+        df = df[df.index >= start_date]
+    if end_date:
+        end_dt = pd.Timestamp(end_date) + pd.Timedelta(hours=23, minutes=59, seconds=59)
+        df = df[df.index <= end_dt]
+
+    points = []
+    for idx, row in df.iterrows():
+        date_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10]
+        points.append(FundFlowPoint(
+            date=date_str,
+            close=round(float(row["close"]), 2) if pd.notna(row.get("close")) else 0,
+            main_net=round(float(row["main_net"]), 2) if pd.notna(row.get("main_net")) else 0,
+            main_pct=round(float(row["main_pct"]), 4) if pd.notna(row.get("main_pct")) else None,
+            super_large_net=round(float(row["super_large_net"]), 2) if pd.notna(row.get("super_large_net")) else None,
+            large_net=round(float(row["large_net"]), 2) if pd.notna(row.get("large_net")) else None,
+            medium_net=round(float(row["medium_net"]), 2) if pd.notna(row.get("medium_net")) else None,
+            small_net=round(float(row["small_net"]), 2) if pd.notna(row.get("small_net")) else None,
+        ))
+
+    name = None
+    try:
+        quote = fetch_realtime_quote(symbol)
+        name = quote.get("name")
+    except Exception:
+        pass
+
+    return FundFlowResponse(
+        symbol=symbol,
+        name=name,
+        points=points,
+        signal=None,
+    )
+
     """Convert THS/XQ code like SH601xxx → 601xxx.SH"""
     code = str(code).strip()
     if code.upper().startswith("SH"):
@@ -2559,6 +3933,392 @@ def _normalize_ths_code(code: str) -> str:
     if code.startswith(("0", "3", "2")):
         return f"{code}.SZ"
     return code
+
+
+def _normalize_ths_code(code: str) -> str:
+    """Normalize TongHuaShun format code to standard format.
+
+    Handles formats like:
+    - 'sh600519' -> '600519.SH'
+    - 'sz000001' -> '000001.SZ'
+    - '600519' -> '600519.SH'
+    - '000001' -> '000001.SZ'
+    """
+    code = code.strip().upper()
+
+    # Already has exchange suffix
+    if '.' in code:
+        parts = code.split('.')
+        if len(parts) == 2 and len(parts[1]) == 2:
+            return code
+        # Handle SS -> SH
+        if parts[1] == 'SS':
+            return f"{parts[0]}.SH"
+
+    # Handle sh/sz prefix
+    if code.startswith('SH'):
+        return f"{code[2:]}.SH"
+    if code.startswith('SZ'):
+        return f"{code[2:]}.SZ"
+    if code.startswith('BJ'):
+        return f"{code[2:]}.BJ"
+
+    # Bare 6-digit code
+    m = re.search(r'(\d{6})', code)
+    if m:
+        num = m.group(1)
+        market = "SH" if num.startswith(("5", "6", "9")) else "SZ"
+        return f"{num}.{market}"
+
+    return code
+
+
+
+
+@app.get("/v1/market/bollinger-deviation", response_model=BollingerDeviationResponse)
+def get_bollinger_deviation(
+    symbol: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    period: Optional[str] = "daily",
+) -> BollingerDeviationResponse:
+    """布林乖离指标接口 — MCCD柱状图 + 布林带延展线"""
+    from tradingagents.indicators import calculate_bollinger_deviation, get_bollinger_deviation_signal, fetch_realtime_data, fetch_realtime_quote
+
+    period = period if period in _KLINE_PERIOD_MAP else "daily"
+    if start_date and end_date:
+        days = max(250, (pd.Timestamp(end_date) - pd.Timestamp(start_date)).days + 60)
+    else:
+        days = _indicator_days_map.get(period, 250)
+
+    try:
+        df = fetch_realtime_data(symbol, days=days, period=period)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"数据获取失败: {e}")
+
+    if period != "daily":
+        df = _aggregate_daily_df(df, period)
+        df.index = pd.to_datetime(df.index)
+
+    result = calculate_bollinger_deviation(df)
+    signal = get_bollinger_deviation_signal(result)
+
+    def _to_native(obj):
+        if isinstance(obj, dict):
+            return {k: _to_native(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_to_native(v) for v in obj]
+        if isinstance(obj, (np.bool_,)):
+            return bool(obj)
+        if isinstance(obj, (np.integer,)):
+            return int(obj)
+        if isinstance(obj, (np.floating,)):
+            return float(obj)
+        if isinstance(obj, pd.Timestamp):
+            return obj.strftime("%Y-%m-%d %H:%M:%S")
+        return obj
+
+    signal = _to_native(signal)
+
+    if start_date:
+        result = result[result.index >= start_date]
+    if end_date:
+        end_dt = pd.Timestamp(end_date) + pd.Timedelta(hours=23, minutes=59, seconds=59)
+        result = result[result.index <= end_dt]
+
+    points = []
+    for idx, row in result.iterrows():
+        date_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10]
+        points.append(BollingerDeviationPoint(
+            date=date_str,
+            close=round(float(row["close"]), 2) if pd.notna(row["close"]) else 0,
+            mccd=round(float(row["mccd"]), 2) if pd.notna(row["mccd"]) else 0,
+            ub=round(float(row["ub"]), 2) if pd.notna(row["ub"]) else None,
+            lb=round(float(row["lb"]), 2) if pd.notna(row["lb"]) else None,
+            uub=round(float(row["uub"]), 2) if pd.notna(row["uub"]) else None,
+            llb=round(float(row["llb"]), 2) if pd.notna(row["llb"]) else None,
+            is_cross_lp=bool(row.get("is_cross_lp", False)),
+            is_warning=bool(row.get("is_warning", False)),
+        ))
+
+    name = None
+    try:
+        quote = fetch_realtime_quote(symbol)
+        name = quote.get("name")
+    except Exception:
+        pass
+
+    return BollingerDeviationResponse(
+        symbol=symbol,
+        name=name,
+        points=points,
+        signal=signal,
+    )
+
+
+@app.get("/v1/market/bias-analysis", response_model=BiasAnalysisResponse)
+def get_bias_analysis(symbol: str) -> BiasAnalysisResponse:
+    """乖离率分布分析 — 近1年MA13乖离率分布 + 高位回撤概率 + 低位反弹概率"""
+    from tradingagents.indicators import fetch_realtime_data, fetch_realtime_quote
+
+    try:
+        df = fetch_realtime_data(symbol, days=380, period="daily")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"K线数据获取失败: {e}")
+
+    if df.empty:
+        raise HTTPException(status_code=404, detail="无K线数据")
+
+    df["ma13"] = df["close"].rolling(13).mean()
+    df["bias"] = (df["close"] - df["ma13"]) / df["ma13"] * 100
+
+    # 计算牛熊线乖离率 (gs_zj)
+    try:
+        from tradingagents.indicators.niuxiong_line import calculate_gs_strategy
+        gs = calculate_gs_strategy(df)
+        df["gs_zj"] = gs["gs_zj"]
+    except Exception:
+        df["gs_zj"] = float("nan")
+
+    dv = df.dropna(subset=["ma13"])
+    if len(dv) < 50:
+        raise HTTPException(status_code=404, detail="有效交易日不足50天，无法分析")
+
+    # 保存日期再转整数索引（后面按位置偏移算N日后收益）
+    dates = [str(d)[:10] for d in dv.index]
+    start_date = dates[0]
+    end_date = dates[-1]
+    dv = dv.reset_index(drop=True)
+
+    bias = dv["bias"]
+
+    # --- 分布区间统计 ---
+    dist_bins = [(-99, -10, "<-10%"), (-10, -5, "-10~-5%"), (-5, -3, "-5~-3%"),
+                 (-3, -1, "-3~-1%"), (-1, 0, "-1~0%"), (0, 1, "0~1%"),
+                 (1, 3, "1~3%"), (3, 5, "3~5%"), (5, 10, "5~10%"), (10, 99, ">10%")]
+    distribution = {}
+    for lo, hi, label in dist_bins:
+        count = int(((dv["bias"] > lo) & (dv["bias"] <= hi)).sum())
+        distribution[label] = count
+
+    # --- 统计量 ---
+    stats = BiasStats(
+        mean=round(float(bias.mean()), 2),
+        median=round(float(bias.median()), 2),
+        std=round(float(bias.std()), 2),
+        max_val=round(float(bias.max()), 2),
+        min_val=round(float(bias.min()), 2),
+        skewness=round(float(bias.skew()), 2),
+        quantile_10=round(float(bias.quantile(0.10)), 2),
+        quantile_25=round(float(bias.quantile(0.25)), 2),
+        quantile_75=round(float(bias.quantile(0.75)), 2),
+        quantile_90=round(float(bias.quantile(0.90)), 2),
+    )
+
+    # --- 正向高位乖离 → 回撤概率 ---
+    pullback_rows: List[BiasProbabilityRow] = []
+    for pct in [0.60, 0.70, 0.75, 0.80, 0.85, 0.90]:
+        thresh = float(bias.quantile(pct))
+        idxs = dv.index[dv["bias"] >= thresh]
+        row_data = {}
+        for horizon in [1, 3, 5, 10]:
+            rets = []
+            for i in idxs:
+                if i + horizon < len(dv):
+                    ret = (dv.loc[i + horizon, "close"] - dv.loc[i, "close"]) / dv.loc[i, "close"] * 100
+                    rets.append(float(ret))
+            if rets:
+                pb_prob = round(sum(1 for r in rets if r < 0) / len(rets) * 100, 1)
+                avg_ret = round(float(np.mean(rets)), 2)
+                row_data[f"day_{horizon}"] = (pb_prob, avg_ret, len(rets))
+        if row_data:
+            d1 = row_data.get("day_1")
+            d3 = row_data.get("day_3", d1)
+            d5 = row_data.get("day_5", d1)
+            d10 = row_data.get("day_10", d1)
+            if d1 is None:
+                continue
+            pullback_rows.append(BiasProbabilityRow(
+                threshold_label=f"P{int(pct*100)}(>{thresh:.1f}%)",
+                threshold_value=thresh,
+                day_1_pct=d1[0], day_3_pct=d3[0], day_5_pct=d5[0], day_10_pct=d10[0],
+                day_10_avg_ret=d10[1], sample_count=d1[2],
+            ))
+
+    # --- 负向低位乖离 → 反弹概率 ---
+    rebound_rows: List[BiasProbabilityRow] = []
+    for pct in [0.50, 0.40, 0.30, 0.25, 0.20, 0.15, 0.10]:
+        thresh = float(bias.quantile(pct))
+        idxs = dv.index[dv["bias"] <= thresh]
+        row_data = {}
+        for horizon in [1, 3, 5, 10]:
+            rets = []
+            for i in idxs:
+                if i + horizon < len(dv):
+                    ret = (dv.loc[i + horizon, "close"] - dv.loc[i, "close"]) / dv.loc[i, "close"] * 100
+                    rets.append(float(ret))
+            if rets:
+                rb_prob = round(sum(1 for r in rets if r > 0) / len(rets) * 100, 1)
+                avg_ret = round(float(np.mean(rets)), 2)
+                row_data[f"day_{horizon}"] = (rb_prob, avg_ret, len(rets))
+        if row_data:
+            d1 = row_data.get("day_1")
+            d3 = row_data.get("day_3", d1)
+            d5 = row_data.get("day_5", d1)
+            d10 = row_data.get("day_10", d1)
+            if d1 is None:
+                continue
+            rebound_rows.append(BiasProbabilityRow(
+                threshold_label=f"P{int(pct*100)}(<{thresh:.1f}%)",
+                threshold_value=thresh,
+                day_1_pct=d1[0], day_3_pct=d3[0], day_5_pct=d5[0], day_10_pct=d10[0],
+                day_10_avg_ret=d10[1], sample_count=d1[2],
+            ))
+
+    # --- 摘要 ---
+    pb_high = pullback_rows[3] if len(pullback_rows) > 3 else pullback_rows[-1] if pullback_rows else None
+    rb_low = rebound_rows[-1] if rebound_rows else None
+
+    pullback_summary = ""
+    if pb_high:
+        pullback_summary = (
+            f"乖离率高位(>{pb_high.threshold_value:.1f}%)时，"
+            f"3-5日回撤概率约{pb_high.day_3_pct:.0f}-{pb_high.day_5_pct:.0f}%，"
+            f"但10日回撤概率骤降至{pb_high.day_10_pct:.0f}%（平均收益{pb_high.day_10_avg_ret:+.1f}%）"
+        )
+    rebound_summary = ""
+    if rb_low:
+        rebound_summary = (
+            f"乖离率低位(<{rb_low.threshold_value:.1f}%)时，"
+            f"1日反弹概率{rb_low.day_1_pct:.0f}%，10日反弹概率{rb_low.day_10_pct:.0f}%"
+            f"（平均收益{rb_low.day_10_avg_ret:+.1f}%）"
+        )
+
+    # --- 每日乖离率时序数据 ---
+    bias_points: List[BiasPoint] = []
+    for i in dv.index:
+        row = dv.loc[i]
+        dt = dates[i]
+        gs_val = row.get("gs_zj")
+        bias_points.append(BiasPoint(
+            date=dt,
+            close=round(float(row["close"]), 2),
+            ma13=round(float(row["ma13"]), 2),
+            bias_pct=round(float(row["bias"]), 2),
+            zj_bias=round(float(gs_val), 2) if pd.notna(gs_val) else None,
+        ))
+
+    name = None
+    try:
+        quote = fetch_realtime_quote(symbol)
+        name = quote.get("name")
+    except Exception:
+        pass
+
+    return BiasAnalysisResponse(
+        symbol=symbol,
+        name=name,
+        start_date=start_date,
+        end_date=end_date,
+        total_days=len(dv),
+        stats=stats,
+        points=bias_points,
+        distribution=distribution,
+        pullback_after_high=pullback_rows,
+        rebound_after_low=rebound_rows,
+        pullback_summary=pullback_summary,
+        rebound_summary=rebound_summary,
+    )
+
+
+@app.get("/v1/market/bias-snapshot", response_model=BiasSnapshotResponse)
+def get_bias_snapshot(symbol: str) -> BiasSnapshotResponse:
+    """盘中实时乖离率快照 — 用实时价÷MA13计算当前乖离率"""
+    from tradingagents.indicators import fetch_realtime_quote
+    from tradingagents.indicators.niuxiong_line import calculate_gs_strategy
+
+    # 1. 取实时行情
+    try:
+        qt = fetch_realtime_quote(symbol)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"行情获取失败: {e}")
+
+    price = qt.get("price", 0)
+    if not price or price <= 0:
+        raise HTTPException(status_code=500, detail="无效行情价格")
+
+    # 2. 取近90天K线算MA13和牛熊线（fetch_realtime_data 已是前复权）
+    try:
+        from tradingagents.indicators import fetch_realtime_data
+        df = fetch_realtime_data(symbol, days=90, period="daily")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"K线数据获取失败: {e}")
+
+    if df.empty:
+        raise HTTPException(status_code=404, detail="无K线数据")
+
+    df["ma13"] = df["close"].rolling(13).mean()
+
+    try:
+        gs = calculate_gs_strategy(df)
+        df["gs_zj"] = gs["gs_zj"]
+    except Exception:
+        df["gs_zj"] = float("nan")
+
+    latest = df.dropna(subset=["ma13"]).iloc[-1]
+    ma13_val = float(latest["ma13"])
+    bias_pct = round((price - ma13_val) / ma13_val * 100, 2)
+
+    zj_val = latest.get("gs_zj")
+    zj_bias = round(float(zj_val), 2) if pd.notna(zj_val) else None
+
+    # 3. 行情时间 + 交易时段
+    timestamp = qt.get("time", "") or ""
+    from tradingagents.dataflows.trade_calendar import cn_market_phase
+    market_phase = cn_market_phase()
+
+    return BiasSnapshotResponse(
+        symbol=symbol,
+        name=qt.get("name"),
+        price=round(price, 2),
+        change_pct=round(float(qt.get("change_pct", 0)), 2),
+        ma13=round(ma13_val, 2),
+        bias_pct=bias_pct,
+        zj_bias=zj_bias,
+        timestamp=timestamp,
+        market_phase=market_phase,
+    )
+
+
+@app.get("/v1/market/dark-pool-analysis", response_model=DarkPoolAnalysisResponse)
+def get_dark_pool_analysis(symbol: str, date: Optional[str] = None) -> DarkPoolAnalysisResponse:
+    """v4暗盘资金分析: 机构参与度 + 尾盘异动 + 拆单检测"""
+    from api.services.market_analysis_service import analyze_dark_pool
+
+    if not symbol:
+        raise HTTPException(status_code=400, detail="symbol is required")
+
+    result = analyze_dark_pool(symbol, date)
+    if result.get('error'):
+        return DarkPoolAnalysisResponse(symbol=symbol, date=date or '', error=result['error'])
+
+    return DarkPoolAnalysisResponse(
+        symbol=result['symbol'],
+        name=result.get('name'),
+        date=result['date'],
+        market=DarkPoolMarket(**result['market']) if result.get('market') else None,
+        dim1_institutional=DarkPoolInstitutional(**result['dim1_institutional']) if result.get('dim1_institutional') else None,
+        dim2_tail=DarkPoolTail(**result['dim2_tail']) if result.get('dim2_tail') else None,
+        dim3_split=DarkPoolDimension(**result['dim3_split']) if result.get('dim3_split') else None,
+        composite=DarkPoolComposite(
+            signals=result['composite'].get('signals', []),
+            confidence=result['composite'].get('confidence', 0),
+            verdict=result['composite'].get('verdict', ''),
+            intent=result['composite'].get('intent', ''),
+            prediction=result['composite'].get('prediction', ''),
+            key_facts=result['composite'].get('key_facts', []),
+        ) if result.get('composite') else None,
+    )
 
 
 @app.get("/v1/market/hot-stocks")
@@ -2665,6 +4425,217 @@ def get_hot_stocks(source: str = "em", limit: int = 30) -> Dict:
     )
 
 
+def _try_reuse_report(user_id: str, symbol: str, trade_date: str) -> Optional[str]:
+    """检查是否存在可复用的已完成报告，避免重复分析消耗算力。
+
+    规则：
+    - 盘前/盘中/午休 (9:00-15:00): 30 分钟内不重复分析
+    - 盘后/休市 (15:00 之后): 当日已完成直接复用
+    - 失败的分析: 始终重新分析
+
+    Returns: 可复用的 report_id，或 None 表示需要重新分析。
+    """
+    try:
+        from tradingagents.dataflows.trade_calendar import cn_market_phase
+        phase = cn_market_phase()
+    except Exception:
+        return None
+
+    try:
+        with get_db_ctx() as db:
+            existing = db.query(ReportDB).filter(
+                ReportDB.user_id == user_id,
+                ReportDB.symbol == symbol,
+                ReportDB.trade_date == trade_date,
+            ).order_by(ReportDB.created_at.desc()).first()
+
+            if not existing:
+                return None
+            if existing.status != "completed":
+                return None
+
+            # 盘前+盘中+午休：30分钟内不重复
+            if phase in ("pre_open", "in_session", "lunch_break"):
+                created_at = existing.created_at
+                if created_at:
+                    if created_at.tzinfo is not None:
+                        created_at = created_at.replace(tzinfo=None)
+                    elapsed = (datetime.utcnow() - created_at).total_seconds()
+                    if elapsed < 1800:
+                        return existing.id
+                    return None
+
+            # 盘后/休市：只复用收盘后(15:00以后)生成的分析，盘中生成的数据不完整
+            if phase in ("post_close", "closed"):
+                created_at = existing.created_at
+                if created_at:
+                    if created_at.tzinfo is not None:
+                        created_at = created_at.replace(tzinfo=None)
+                    # 转换为北京时间判断是否在收盘后
+                    cn_hour = (created_at + timedelta(hours=8)).hour
+                    if cn_hour >= 15:
+                        return existing.id
+                return None
+    except Exception as e:
+        _log(f"[dedup] _try_reuse_report error: {type(e).__name__}: {e}")
+
+    return None
+
+
+def _instant_complete_from_report(job_id: str, report_id: str, user_id: str) -> None:
+    """从已有 report 数据填充一个即时完成的 job，前端无需改动即可获取结果。"""
+    try:
+        with get_db_ctx() as db:
+            report = db.query(ReportDB).filter(ReportDB.id == report_id).first()
+            if not report:
+                return
+            now = _utcnow_iso()
+            _set_job(
+                job_id,
+                job_id=job_id,
+                user_id=user_id,
+                status="completed",
+                created_at=now,
+                started_at=now,
+                finished_at=now,
+                symbol=report.symbol,
+                trade_date=report.trade_date,
+                decision=report.decision,
+                result=report.result_data,
+                error=None,
+            )
+            # 先发 job.created 让前端状态机脱离"识别意图"阶段
+            _emit_job_event(job_id, "job.created", {
+                "job_id": job_id,
+                "symbol": report.symbol,
+                "trade_date": report.trade_date,
+            })
+            _emit_job_event(job_id, "job.completed", {
+                "job_id": job_id,
+                "decision": report.decision,
+                "direction": report.direction,
+                "result": report.result_data,
+                "confidence": report.confidence,
+                "target_price": report.target_price,
+                "stop_loss_price": report.stop_loss_price,
+                "risk_items": report.risk_items,
+                "key_metrics": report.key_metrics,
+                "reused": True,
+            })
+            _log(f"[dedup] Reused report {report_id} for {report.symbol}/{report.trade_date} → job {job_id}")
+    except Exception as e:
+        _log(f"[dedup] _instant_complete_from_report error: {type(e).__name__}: {e}")
+
+
+@app.get("/v1/yang-yin/history")
+def get_yang_yin_history(days: int = 30) -> List[Dict]:
+    """返回v0.7模型阳谱/阴谱历史数据。"""
+    from tradingagents.yang_yin import load_history
+    hist = load_history()
+    if hist.empty:
+        return []
+    hist = hist.sort_values("trade_date").tail(days)
+    cols = ["trade_date", "yang_pct", "yin_pct"]
+    if "updated_at" in hist.columns:
+        cols.append("updated_at")
+    return hist[cols].to_dict(orient="records")
+
+
+@app.get("/v1/gold-finger/history")
+def get_gold_finger_history(days: int = 30) -> List[Dict]:
+    """返回金/银手指历史信号。signal: 1=金, 0=银"""
+    from tradingagents.yang_yin.gold_silver_v8_1 import load_gold_finger_history
+    hist = load_gold_finger_history()
+    if hist.empty:
+        return []
+    hist = hist.sort_values("trade_date").tail(days)
+    return hist[["trade_date", "signal", "prob"]].to_dict(orient="records")
+
+
+@app.get("/v1/red-green-bg/history")
+def get_red_green_bg_history(days: int = 30) -> List[Dict]:
+    """返回红绿背景历史。background: 红/绿"""
+    from tradingagents.yang_yin import YangYinPipeline, get_bg_history
+    pipeline = YangYinPipeline()
+    return get_bg_history(pipeline, days=days)
+
+
+@app.get("/v1/dapan-dianjin/events")
+async def dapan_dianjin_events(request: Request):
+    """SSE 推送：大盘点金扫描完成时通知前端刷新数据（阳谱/金手指/红绿背景）"""
+    async def event_generator():
+        notify_file = Path("data/yang_yin_cache/summary/dapan_update.json")
+        last_mtime = 0.0
+        while True:
+            if await request.is_disconnected():
+                break
+            try:
+                if notify_file.exists():
+                    mtime = notify_file.stat().st_mtime
+                    if mtime > last_mtime:
+                        last_mtime = mtime
+                        yield f"event: scan_completed\ndata: {json.dumps({'type': 'scan_completed', 'ts': datetime.now().isoformat()})}\n\n"
+            except Exception:
+                pass
+            await asyncio.sleep(5)
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/v1/strategy/39rules-decision", response_model=StrategyDecisionResponse)
+def get_39rules_decision(
+    symbol: str,
+    current_user: UserDB = Depends(_require_web_user),
+) -> StrategyDecisionResponse:
+    """39规则量价快速决策。同步端点，~60s。"""
+    # 符号标准化
+    normalized = _normalize_symbol(symbol)
+    if not _RESOLVABLE_SYMBOL_RE.match(normalized):
+        raise HTTPException(status_code=400, detail=f"无法解析股票代码: {symbol!r}")
+
+    # 提取纯代码（去掉后缀）
+    code = normalized.split(".")[0]
+
+    # 获取股票名称
+    name = ""
+    try:
+        stock_map = _load_cn_stock_map()
+        name = {v.split(".")[0]: k for k, v in stock_map.items()}.get(code, code)
+    except Exception:
+        name = code
+
+    # 获取市场状态
+    market_state = "未知"
+    try:
+        from tradingagents.strategy.market_state import fetch_sh_index_data, classify_market_state, get_current_market_state
+        sh_df = fetch_sh_index_data()
+        sh_df = classify_market_state(sh_df)
+        market_state = get_current_market_state(sh_df)["state"]
+    except Exception:
+        pass
+
+    # 获取K线数据
+    from tradingagents.indicators import fetch_realtime_data
+    df = fetch_realtime_data(normalized, days=250, period="daily")
+    if df is None or df.empty:
+        raise HTTPException(status_code=500, detail=f"无法获取 {symbol} 的K线数据")
+
+    # 事实引擎计算
+    from tradingagents.strategy.fact_engine import compute_facts
+    facts = compute_facts(df, market_state=market_state)
+
+    # LLM决策
+    from tradingagents.strategy.llm_decision import run_decision
+    result = run_decision(facts, normalized, name, lookback=15, full_df=facts)
+
+    if "error" in result:
+        raise HTTPException(status_code=500, detail=f"LLM决策失败: {result.get('error')}")
+
+    result["name"] = name
+    return StrategyDecisionResponse(**result)
+
+
 @app.post("/v1/analyze", response_model=AnalyzeResponse)
 async def analyze(
     request: AnalyzeRequest,
@@ -2686,8 +4657,16 @@ async def analyze(
     merged_user_context = await asyncio.to_thread(_load_user_context)
     _apply_user_context_to_request(request, merged_user_context)
 
+    # 去重：检查是否存在可复用的已完成报告
+    reused_id = await asyncio.to_thread(
+        _try_reuse_report, current_user.id, request.symbol, request.trade_date
+    )
     job_id = uuid4().hex
     now = _utcnow_iso()
+    if reused_id:
+        _instant_complete_from_report(job_id, reused_id, current_user.id)
+        return AnalyzeResponse(job_id=job_id, status="completed", created_at=now)
+
     _set_job(
         job_id,
         job_id=job_id,
@@ -2707,6 +4686,19 @@ async def analyze(
         "job.created",
         {"job_id": job_id, "symbol": request.symbol, "trade_date": request.trade_date},
     )
+    # Log user query
+    try:
+        with get_db_ctx() as db:
+            db.add(UserQueryLogDB(
+                id=uuid4().hex,
+                user_id=current_user.id,
+                email=current_user.email,
+                query_text=request.symbol,
+                symbol=request.symbol,
+            ))
+            db.commit()
+    except Exception:
+        pass
     if request.dry_run:
         await _run_job(job_id, request, True, True, current_user.id, "api")
         final_status = _get_job(job_id).get("status", "completed")
@@ -2984,9 +4976,9 @@ async def chat_completions(
                 symbol, trade_date, horizons, focus_areas, specific_questions, inferred_user_context = \
                     await _ai_extract_symbol_and_date_streaming(text, config, job_id)
 
-                if not symbol:
+                if not symbol or not _RESOLVABLE_SYMBOL_RE.match(symbol):
                     _emit_job_event(job_id, "job.failed", {
-                        "error": "抱歉，我没能从您的消息中识别出股票标的。请输入代码（如 600519.SH）或可识别的公司名称。"
+                        "error": f"抱歉，无法识别股票标的 {symbol or '未知'}。请输入有效的代码（如 600519.SH）或可识别的公司名称。"
                     })
                     return
 
@@ -3032,6 +5024,15 @@ async def chat_completions(
                     user_notes=merged_user_context.get("user_notes"),
                 )
                 now = _utcnow_iso()
+
+                # 去重：检查是否存在可复用的已完成报告
+                reused_id = _try_reuse_report(
+                    current_user.id, analyze_req.symbol, analyze_req.trade_date
+                )
+                if reused_id:
+                    _instant_complete_from_report(job_id, reused_id, current_user.id)
+                    return
+
                 _set_job(
                     job_id,
                     job_id=job_id,
@@ -3051,6 +5052,19 @@ async def chat_completions(
                     "job.created",
                     {"job_id": job_id, "symbol": analyze_req.symbol, "trade_date": analyze_req.trade_date},
                 )
+                # Log user query
+                try:
+                    with get_db_ctx() as db:
+                        db.add(UserQueryLogDB(
+                            id=uuid4().hex,
+                            user_id=current_user.id,
+                            email=current_user.email,
+                            query_text=text,
+                            symbol=analyze_req.symbol,
+                        ))
+                        db.commit()
+                except Exception:
+                    pass
                 await _run_job(job_id, analyze_req, True, True, current_user.id, "chat")
             except Exception as exc:
                 _log(f"[chat] _extract_and_run failed: {exc}")
@@ -3067,8 +5081,8 @@ async def chat_completions(
     symbol, trade_date, horizons, focus_areas, specific_questions, inferred_user_context = \
         await asyncio.to_thread(_ai_extract_symbol_and_date, text, config)
 
-    if not symbol:
-        raise HTTPException(status_code=400, detail="抱歉，我没能从您的消息中识别出股票标的。请输入代码（如 600519.SH）或可识别的公司名称。")
+    if not symbol or not _RESOLVABLE_SYMBOL_RE.match(symbol):
+        raise HTTPException(status_code=400, detail=f"抱歉，无法识别股票标的 {symbol or '未知'}。请输入有效的代码（如 600519.SH）或可识别的公司名称。")
 
     pre_intent = {
         "raw_query": text,
@@ -3111,8 +5125,35 @@ async def chat_completions(
         constraints=merged_user_context.get("constraints", []),
         user_notes=merged_user_context.get("user_notes"),
     )
+
+    # 去重：检查是否存在可复用的已完成报告
+    reused_id = await asyncio.to_thread(
+        _try_reuse_report, current_user.id, analyze_req.symbol, analyze_req.trade_date
+    )
     job_id = uuid4().hex
     now = _utcnow_iso()
+    if reused_id:
+        _instant_complete_from_report(job_id, reused_id, current_user.id)
+        return {
+            "id": f"chatcmpl-{job_id}",
+            "object": "chat.completion",
+            "created": int(datetime.now().timestamp()),
+            "model": request.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": (
+                            f"该股票今日已分析，直接返回已有结果：{job_id}\n"
+                            f"symbol={analyze_req.symbol}, trade_date={analyze_req.trade_date}\n"
+                        ),
+                    },
+                }
+            ],
+        }
+
     _set_job(
         job_id,
         job_id=job_id,
@@ -3223,6 +5264,11 @@ def list_reports(
     code_to_name = _get_reverse_stock_map_cached_only()
     for r in reports:
         r.name = code_to_name.get(r.symbol, r.symbol)
+        # 恢复孤儿报告：job不在内存中说明服务器重启过，标记failed
+        if str(r.status or "") in report_service.ACTIVE_REPORT_STATUSES:
+            job_id = str(getattr(r, "id", ""))
+            if job_id and not _get_job(job_id):
+                r = report_service.finalize_orphan_report(db, r)
         _attach_job_runtime_state(r, str(getattr(r, "id", "")))
     return {"total": total, "reports": reports}
 
@@ -3378,6 +5424,53 @@ def delete_backtest(job_id: str) -> Dict:
     if not _bt.delete_job(job_id):
         raise HTTPException(status_code=404, detail="回测任务不存在")
     return {"message": "已删除"}
+
+
+# ─── Signal Accuracy Endpoints ─────────────────────────────────────────────────
+
+from api.services import accuracy_service as _acc
+
+
+@app.post("/v1/accuracy/backfill")
+def accuracy_backfill(
+    force: bool = Query(False, description="强制重新计算所有回测（忽略已有数据）"),
+    db: Session = Depends(get_db),
+    current_user: UserDB = Depends(_require_api_user),
+) -> Dict:
+    """对历史报告运行回测，计算信号准确率。"""
+    try:
+        summary = _acc.backfill_reports(user_id=current_user.id, force=force)
+        return {"status": "ok", "message": f"已回测 {summary['backtested']}/{summary['total_reports']} 条信号", "summary": _acc.get_accuracy_summary(user_id=current_user.id)}
+    except Exception as exc:
+        raise HTTPException(500, f"回测失败: {exc}")
+
+
+@app.get("/v1/accuracy/summary")
+def accuracy_summary(
+    db: Session = Depends(get_db),
+    current_user: UserDB = Depends(_require_api_user),
+) -> Dict:
+    """获取信号准确率汇总统计。"""
+    try:
+        return _acc.get_accuracy_summary(user_id=current_user.id)
+    except Exception as exc:
+        raise HTTPException(500, str(exc))
+
+
+@app.get("/v1/accuracy/details")
+def accuracy_details(
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: UserDB = Depends(_require_api_user),
+) -> Dict:
+    """获取每条信号的准确率明细。"""
+    try:
+        return _acc.get_accuracy_details(
+            user_id=current_user.id, limit=limit, offset=offset
+        )
+    except Exception as exc:
+        raise HTTPException(500, str(exc))
 
 
 # ─── Runtime Config Endpoints ────────────────────────────────────────────────
@@ -3647,6 +5740,11 @@ def request_login_code(request: AuthRequestCodeRequest):
     if not re.match(r"^[^@\s]+@[^@\s.]+\.[^@\s.]+$", email):
         raise HTTPException(status_code=400, detail="邮箱格式不正确")
     with get_db_ctx() as db:
+        user = auth_service.get_user_by_email(db, email)
+        if not user or not user.is_active:
+            raise HTTPException(status_code=403, detail="该邮箱未授权，请联系管理员")
+        if user.is_banned:
+            raise HTTPException(status_code=403, detail="账号已被封禁")
         code = auth_service.upsert_login_code(db, email)
     # DB session 已释放，SMTP 不会阻塞连接池
     dev_code = auth_service.send_login_code(email, code)
@@ -3660,6 +5758,11 @@ def request_login_code(request: AuthRequestCodeRequest):
 def verify_login_code(body: AuthVerifyCodeRequest, request: Request, db: Session = Depends(get_db)):
     user = auth_service.verify_login_code(db, body.email, body.code, client_ip=_get_real_ip(request))
     if not user:
+        existing = auth_service.get_user_by_email(db, body.email)
+        if existing and existing.is_banned:
+            raise HTTPException(status_code=403, detail="账号已被封禁")
+        if existing and not existing.is_active:
+            raise HTTPException(status_code=403, detail="该邮箱未授权，请联系管理员")
         raise HTTPException(status_code=400, detail="验证码错误或已过期")
     access_token = auth_service.create_access_token(user)
     return AuthVerifyCodeResponse(access_token=access_token, user=user)
@@ -3668,6 +5771,245 @@ def verify_login_code(body: AuthVerifyCodeRequest, request: Request, db: Session
 @app.get("/v1/auth/me", response_model=UserResponse)
 def get_me(current_user: UserDB = Depends(_require_web_user)):
     return current_user
+
+
+# ─── Admin Routes ────────────────────────────────────────────────
+def _require_admin(current_user: UserDB = Depends(_require_web_user)):
+    if not current_user.is_admin:
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    return current_user
+
+
+class AdminUserResponse(BaseModel):
+    id: str
+    email: str
+    is_active: bool
+    is_admin: bool
+    is_banned: bool
+    ban_reason: Optional[str] = None
+    created_at: Optional[datetime] = None
+    last_login_at: Optional[datetime] = None
+    last_login_ip: Optional[str] = None
+
+
+class AdminUserListResponse(BaseModel):
+    users: list[AdminUserResponse]
+    total: int
+
+
+class AdminBanRequest(BaseModel):
+    reason: Optional[str] = None
+
+
+class AdminCreateUserRequest(BaseModel):
+    email: str
+    is_admin: bool = False
+
+
+@app.post("/v1/admin/users", response_model=AdminUserResponse)
+def admin_create_user(
+    body: AdminCreateUserRequest,
+    db: Session = Depends(get_db),
+    _admin: UserDB = Depends(_require_admin),
+):
+    user = admin_service.create_user(db, email=body.email, is_admin=body.is_admin)
+    return AdminUserResponse(
+        id=user.id, email=user.email, is_active=user.is_active,
+        is_admin=user.is_admin, is_banned=user.is_banned, ban_reason=user.ban_reason,
+        created_at=user.created_at, last_login_at=user.last_login_at, last_login_ip=user.last_login_ip,
+    )
+
+
+@app.get("/v1/admin/users", response_model=AdminUserListResponse)
+def admin_list_users(
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    _admin: UserDB = Depends(_require_admin),
+):
+    users = admin_service.get_all_users(db, skip=skip, limit=limit)
+    total = admin_service.get_user_count(db)
+    return AdminUserListResponse(
+        users=[AdminUserResponse(
+            id=u.id, email=u.email, is_active=u.is_active,
+            is_admin=u.is_admin, is_banned=u.is_banned, ban_reason=u.ban_reason,
+            created_at=u.created_at, last_login_at=u.last_login_at, last_login_ip=u.last_login_ip,
+        ) for u in users],
+        total=total,
+    )
+
+
+@app.post("/v1/admin/users/{user_id}/ban")
+def admin_ban_user(
+    user_id: str,
+    body: AdminBanRequest,
+    db: Session = Depends(get_db),
+    _admin: UserDB = Depends(_require_admin),
+):
+    user = admin_service.ban_user(db, user_id, reason=body.reason)
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    return {"ok": True}
+
+
+@app.post("/v1/admin/users/{user_id}/unban")
+def admin_unban_user(
+    user_id: str,
+    db: Session = Depends(get_db),
+    _admin: UserDB = Depends(_require_admin),
+):
+    user = admin_service.unban_user(db, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    return {"ok": True}
+
+
+@app.delete("/v1/admin/users/{user_id}")
+def admin_delete_user(
+    user_id: str,
+    db: Session = Depends(get_db),
+    _admin: UserDB = Depends(_require_admin),
+):
+    if _admin.id == user_id:
+        raise HTTPException(status_code=400, detail="不能删除自己")
+    ok = admin_service.delete_user(db, user_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    return {"ok": True}
+
+
+@app.post("/v1/admin/users/{user_id}/set-admin")
+def admin_set_admin(
+    user_id: str,
+    db: Session = Depends(get_db),
+    _admin: UserDB = Depends(_require_admin),
+):
+    user = admin_service.set_admin(db, user_id, admin=True)
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    return {"ok": True}
+
+
+@app.post("/v1/admin/users/{user_id}/revoke-admin")
+def admin_revoke_admin(
+    user_id: str,
+    db: Session = Depends(get_db),
+    _admin: UserDB = Depends(_require_admin),
+):
+    if _admin.id == user_id:
+        raise HTTPException(status_code=400, detail="不能撤销自己的管理员权限")
+    user = admin_service.set_admin(db, user_id, admin=False)
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    return {"ok": True}
+
+
+class QueryLogResponse(BaseModel):
+    id: str
+    user_id: str
+    email: Optional[str] = None
+    query_text: Optional[str] = None
+    symbol: Optional[str] = None
+    endpoint: Optional[str] = None
+    ip_address: Optional[str] = None
+    created_at: Optional[datetime] = None
+
+
+class QueryLogListResponse(BaseModel):
+    logs: list[QueryLogResponse]
+    total: int
+
+
+@app.get("/v1/admin/query-logs", response_model=QueryLogListResponse)
+def admin_get_query_logs(
+    skip: int = 0,
+    limit: int = 50,
+    db: Session = Depends(get_db),
+    _admin: UserDB = Depends(_require_admin),
+):
+    query = db.query(UserQueryLogDB).order_by(UserQueryLogDB.created_at.desc())
+    total = query.count()
+    logs = query.offset(skip).limit(limit).all()
+    return QueryLogListResponse(
+        logs=[QueryLogResponse(
+            id=l.id, user_id=l.user_id, email=l.email,
+            query_text=l.query_text, symbol=l.symbol,
+            endpoint=l.endpoint, ip_address=l.ip_address,
+            created_at=l.created_at,
+        ) for l in logs],
+        total=total,
+    )
+
+
+@app.post("/v1/admin/query-logs/cleanup")
+def admin_cleanup_query_logs(
+    keep_days: int = 30,
+    db: Session = Depends(get_db),
+    _admin: UserDB = Depends(_require_admin),
+):
+    cutoff = datetime.now(timezone.utc) - timedelta(days=keep_days)
+    deleted = db.query(UserQueryLogDB).filter(UserQueryLogDB.created_at < cutoff).delete()
+    db.commit()
+    return {"deleted": deleted, "keep_days": keep_days}
+
+
+# ─── Pre-market Briefing ──────────────────────────────────────────────
+
+@app.get("/v1/briefing/daily", response_model=BriefingDetailResponse)
+async def get_daily_briefing(
+    date: Optional[str] = None,
+    db: Session = Depends(get_db),
+    admin: UserDB = Depends(_require_admin),
+):
+    """获取指定日期的盘前速递。默认今天，若不存在且为今天则自动生成。"""
+    from tradingagents.dataflows.trade_calendar import cn_today_str
+    from api.services import briefing_service
+
+    date_str = date or cn_today_str()
+    briefing = briefing_service.get_briefing(db, admin.id, date_str)
+
+    if briefing and briefing.get("status") == "completed":
+        return briefing
+
+    if briefing and briefing.get("status") == "running":
+        return briefing
+
+    if date_str == cn_today_str():
+        result = await briefing_service.generate_briefing(db, admin.id, date_str)
+        return result
+
+    if briefing and briefing.get("status") == "failed":
+        raise HTTPException(status_code=500, detail=f"简报生成失败: {briefing.get('error', '未知错误')}")
+
+    raise HTTPException(status_code=404, detail=f"未找到 {date_str} 的盘前速递")
+
+
+@app.post("/v1/briefing/generate", response_model=BriefingDetailResponse)
+async def generate_briefing(
+    date: Optional[str] = None,
+    db: Session = Depends(get_db),
+    admin: UserDB = Depends(_require_admin),
+):
+    """强制重新生成指定日期的盘前速递。"""
+    from tradingagents.dataflows.trade_calendar import cn_today_str
+    from api.services import briefing_service
+
+    date_str = date or cn_today_str()
+    result = await briefing_service.generate_briefing(db, admin.id, date_str, force=True)
+    return result
+
+
+@app.get("/v1/briefing/list", response_model=BriefingListResponse)
+def list_briefings(
+    limit: int = 30,
+    db: Session = Depends(get_db),
+    admin: UserDB = Depends(_require_admin),
+):
+    """获取历史简报日期列表。"""
+    from api.services import briefing_service
+
+    items = briefing_service.list_briefings(db, admin.id, limit=limit)
+    return BriefingListResponse(items=[BriefingItem(**it) for it in items])
 
 
 @app.get("/v1/config", response_model=UserRuntimeConfigResponse)
@@ -3944,6 +6286,44 @@ def clear_portfolio_import_state(
     portfolio_import_service.clear_imported_portfolio(db, current_user.id)
 
 
+@app.delete("/v1/portfolio/positions/{symbol}", status_code=204)
+def delete_portfolio_position(
+    symbol: str,
+    current_user: UserDB = Depends(_require_api_user),
+    db: Session = Depends(get_db),
+):
+    if not portfolio_import_service.delete_imported_position(db, current_user.id, symbol):
+        raise HTTPException(404, "未找到该持仓")
+
+
+class UpdatePositionRequest(BaseModel):
+    name: Optional[str] = None
+    current_position: Optional[float] = None
+    available_position: Optional[float] = None
+    average_cost: Optional[float] = None
+    market_value: Optional[float] = None
+
+
+@app.patch("/v1/portfolio/positions/{symbol}")
+def update_portfolio_position(
+    symbol: str,
+    body: UpdatePositionRequest,
+    current_user: UserDB = Depends(_require_api_user),
+    db: Session = Depends(get_db),
+):
+    result = portfolio_import_service.update_imported_position(
+        db, current_user.id, symbol,
+        name=body.name,
+        current_position=body.current_position,
+        available_position=body.available_position,
+        average_cost=body.average_cost,
+        market_value=body.market_value,
+    )
+    if result is None:
+        raise HTTPException(404, "未找到该持仓")
+    return result
+
+
 @app.post("/v1/portfolio/parse-image")
 async def parse_position_image_endpoint(
     file: UploadFile = File(...),
@@ -4077,6 +6457,18 @@ def delete_from_watchlist(
 ):
     if not watchlist_service.delete_watchlist_item(db, current_user.id, item_id):
         raise HTTPException(404, "未找到该自选股")
+
+
+@app.put("/v1/watchlist/{item_id}")
+def update_watchlist_item(
+    item_id: str,
+    body: WatchlistUpdateRequest,
+    current_user: UserDB = Depends(_require_api_user),
+    db: Session = Depends(get_db),
+):
+    if not watchlist_service.update_watchlist_notes(db, current_user.id, item_id, body.notes or ""):
+        raise HTTPException(404, "未找到该自选股")
+    return {"id": item_id, "notes": body.notes or ""}
 
 
 # ── Scheduled Analysis ────────────────────────────────────────────────────────
@@ -4516,6 +6908,19 @@ from fastapi.responses import FileResponse
 _uploads_dir = Path(os.getenv("UPLOAD_DIR", str(Path(__file__).parent.parent / "uploads")))
 if _uploads_dir.is_dir():
     app.mount("/uploads", StaticFiles(directory=str(_uploads_dir)), name="uploads")
+
+# --- 兜底重建接口 (必须在SPA catch-all之前注册) ---
+def _ensure_yang_yin_data():
+    """前端检测到阳谱/金银手指/红绿背景数据为空时，触发强制重建。"""
+    from tradingagents.yang_yin.auto_rebuild import check_and_rebuild
+    try:
+        rebuilt = check_and_rebuild(rebuild_force=True)
+        return {"ok": True, "rebuilt": rebuilt}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+app.add_api_route("/v1/yang-yin/ensure-data", _ensure_yang_yin_data, methods=["GET"])
 
 # Mount frontend if dist exists
 dist_path = os.path.join(os.getcwd(), "frontend/dist")
